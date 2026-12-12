@@ -1,0 +1,19 @@
+name: taskbot_mms
+description: Reads texts from Android's MMS inbox, where Google Messages also keeps RCS chat messages.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.10.4
+  flutter: ">=3.3.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.personal.taskbot.mms
+        pluginClass: TaskbotMmsPlugin

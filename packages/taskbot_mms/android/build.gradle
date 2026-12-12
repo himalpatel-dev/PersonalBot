@@ -1,0 +1,24 @@
+group 'com.personal.taskbot.mms'
+version '1.0'
+
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'com.personal.taskbot.mms'
+    compileSdk 36
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    defaultConfig {
+        minSdkVersion 24
+    }
+}
+
+dependencies {
+    // To start the app's background job when a chat arrives (same version
+    // as the workmanager plugin uses).
+    implementation "androidx.work:work-runtime:2.11.2"
+}
