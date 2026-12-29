@@ -6,17 +6,27 @@ import '../background/digest.dart';
 import '../config.dart';
 import '../data/api_key_store.dart';
 import '../data/app_settings.dart';
+import '../data/local_data.dart';
 import '../data/settings_changes.dart';
 import '../pipeline/extractor.dart';
+import '../pipeline/sync_pipeline.dart';
+import '../sources/sms_source.dart';
 import '../system/system_settings.dart';
+import 'background_log_screen.dart';
+import 'demo_data.dart';
+import 'gemini_key_screen.dart';
+import 'disclosures.dart';
+import 'onboarding_screen.dart';
 import 'phase1_screen.dart';
 import 'phase2_screen.dart';
 import 'phase3_screen.dart';
 import 'phase4_screen.dart';
 import 'phase5_screen.dart';
+import 'theme.dart';
 import 'widgets.dart';
 
 /// Everything you can change. Each change is saved right away.
+/// Technical options are under "Developer options" (tap the version 7 times).
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
 
@@ -28,10 +38,12 @@ class _SettingsScreenState extends State<SettingsScreen>
     with WidgetsBindingObserver {
   AppSettings? _s;
   String? _email;
+  bool _hasKey = false;
   bool? _batteryOk;
   bool? _chatAccess;
+  bool _devOptions = false;
+  int _versionTaps = 0;
   bool _busy = false;
-  String? _status;
 
   @override
   void initState() {
@@ -48,27 +60,29 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Back from Android settings (battery, App info): show fresh status.
+    // Back from Android settings (battery, notification access): refresh.
     if (state == AppLifecycleState.resumed) _load();
   }
 
   Future<void> _load() async {
     final s = await AppSettings.load();
     final email = await GoogleAuth.savedEmail();
+    final key = await ApiKeyStore.read();
+    final dev = await UiPrefs.devOptions();
     bool? battery;
-    try {
-      battery = await SystemSettings.isIgnoringBatteryOptimizations();
-    } catch (_) {}
     bool? chatAccess;
     try {
+      battery = await SystemSettings.isIgnoringBatteryOptimizations();
       chatAccess = await TaskbotMms.hasNotificationAccess();
     } catch (_) {}
     if (!mounted) return;
     setState(() {
       _s = s;
       _email = email;
+      _hasKey = key != null && key.isNotEmpty;
       _batteryOk = battery;
       _chatAccess = chatAccess;
+      _devOptions = dev;
     });
   }
 
@@ -78,13 +92,13 @@ class _SettingsScreenState extends State<SettingsScreen>
     await saveSettings(old, next);
   }
 
-  void _say(String text, {bool busy = false}) {
-    if (mounted) {
-      setState(() {
-        _status = text;
-        _busy = busy;
-      });
-    }
+  void _say(String text) {
+    if (mounted) showMessage(context, text);
+  }
+
+  Future<void> _open(Widget screen) async {
+    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => screen));
+    await _load();
   }
 
   Future<void> _editSenders({required bool blocked}) async {
@@ -141,12 +155,11 @@ class _SettingsScreenState extends State<SettingsScreen>
 
     // Try the model on a made-up message first, so a model that doesn't
     // work never gets saved (your real messages would wait otherwise).
-    _say('Testing "$picked" with a sample message…', busy: true);
+    setState(() => _busy = true);
+    _say('Testing "$picked" with a sample message…');
     final key = await ApiKeyStore.read();
-    if (key == null || key.isEmpty) {
-      return _say('❌ Save your Gemini API key first.');
-    }
     try {
+      if (key == null || key.isEmpty) throw 'Save your Gemini API key first.';
       await extractTasks(key, [
         InputMessage(
           id: 'settings_test',
@@ -157,10 +170,11 @@ class _SettingsScreenState extends State<SettingsScreen>
         ),
       ], model: picked);
       await _update(_s!.copyWith(model: picked));
-      _say('✅ Now using ${kGeminiModels[picked]}.');
+      _say('Now using ${kGeminiModels[picked]}.');
     } catch (e) {
-      _say('❌ That model did not work, so TaskBot keeps the old one.\n$e');
+      _say('That model did not work, so TaskBot keeps the old one. $e');
     }
+    if (mounted) setState(() => _busy = false);
   }
 
   Future<void> _pickTime() async {
@@ -174,34 +188,69 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   Future<void> _testDigest() async {
-    _say('Making your summary…', busy: true);
+    setState(() => _busy = true);
+    _say('Making your summary…');
     final ok = await runDigest(test: true);
     _say(
       ok
-          ? '✅ Summary sent. Look in your notifications.'
-          : '❌ Could not make the summary (no internet?). Try again.',
+          ? 'Summary sent. Look in your notifications.'
+          : 'Could not make the summary (no internet?). Try again.',
     );
+    if (mounted) setState(() => _busy = false);
   }
 
   Future<void> _signIn() async {
+    if (!await explainGoogleAccess(context)) return;
     try {
-      final email = await GoogleAuth.signIn();
-      _say('✅ Signed in as $email');
+      final email = await SyncPipeline.signInAndStartGmail();
+      _say('Signed in as $email');
     } catch (e) {
-      _say('❌ Sign-in failed: $e');
+      _say('Sign-in failed: $e');
     }
     await _load();
   }
 
   Future<void> _signOut() async {
+    final ok = await _confirm(
+      'Sign out?',
+      'TaskBot\'s access to your Gmail and Calendar is removed at Google, '
+          'and everything TaskBot saved on this phone is deleted: the '
+          'Activity list, tasks waiting for you, and saved chat messages.\n\n'
+          'Events already in your Calendar stay there.',
+      'Sign out and delete',
+    );
+    if (!ok) return;
+    setState(() => _busy = true);
+    final revoked = await LocalData.signOutAndDelete();
+    _say(
+      revoked
+          ? 'Signed out. Access removed and data deleted.'
+          : 'Signed out and data deleted. Google could not be reached: '
+                'remove TaskBot at myaccount.google.com/permissions.',
+    );
+    if (mounted) setState(() => _busy = false);
+    await _load();
+  }
+
+  Future<void> _deleteData() async {
+    final ok = await _confirm(
+      'Delete saved data?',
+      'Deletes the Activity list, tasks waiting for you, the background '
+          'log and saved chat messages from this phone. Your settings, your '
+          'sign-in and your Calendar events stay.',
+      'Delete',
+    );
+    if (!ok) return;
+    await LocalData.deleteAll();
+    _say('Saved data deleted.');
+  }
+
+  Future<bool> _confirm(String title, String text, String action) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Sign out?'),
-        content: const Text(
-          'TaskBot will stop reading Gmail and adding to Calendar until you '
-          'sign in again. Nothing is deleted.',
-        ),
+        title: Text(title),
+        content: Text(text),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -209,251 +258,429 @@ class _SettingsScreenState extends State<SettingsScreen>
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Sign out'),
+            child: Text(action),
           ),
         ],
       ),
     );
-    if (ok != true) return;
-    await GoogleAuth.signOut();
-    _say('Signed out.');
-    await _load();
+    return ok == true;
   }
 
-  void _open(Widget screen) =>
-      Navigator.of(context).push(MaterialPageRoute(builder: (_) => screen));
+  /// Tapping the version 7 times shows the developer options.
+  Future<void> _tapVersion() async {
+    if (_devOptions) return;
+    _versionTaps++;
+    if (_versionTaps >= 7) {
+      await UiPrefs.setDevOptions(true);
+      setState(() => _devOptions = true);
+      _say('Developer options are now shown at the bottom.');
+    } else if (_versionTaps >= 4) {
+      _say('${7 - _versionTaps} more taps to show developer options.');
+    }
+  }
+
+  Future<void> _hideDevOptions() async {
+    await UiPrefs.setDevOptions(false);
+    setState(() {
+      _devOptions = false;
+      _versionTaps = 0;
+    });
+  }
+
+  void _showPrivacy() {
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('How TaskBot uses your data'),
+        content: const SingleChildScrollView(
+          child: Text(
+            '• TaskBot reads new emails in Gmail, and new SMS and chats from '
+            'your messaging app\'s notifications, only to find tasks.\n\n'
+            '• Each message is sent to Google Gemini with your own API key. '
+            'OTPs and ads are never sent.\n\n'
+            '• Tasks go to a "TaskBot" calendar in your own Google Calendar.\n\n'
+            '• There is no TaskBot server: your messages are not stored '
+            'anywhere else. The Activity list stays on this phone, '
+            'encrypted.\n\n'
+            '• Your data is not sold, not used for ads, and not used to '
+            'train AI models.\n\n'
+            '• Sign out to remove TaskBot\'s Google access and delete its '
+            'saved data.',
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final s = _s;
+    final p = Palette.of(context);
+    if (s == null) {
+      return Scaffold(
+        body: Center(child: CircularProgressIndicator(color: p.accent)),
+      );
+    }
+    final chatOn = _chatAccess == true;
+    final batteryOk = _batteryOk == true;
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings')),
-      body: s == null
-          ? const Center(child: CircularProgressIndicator())
-          : ListView(
-              children: [
-                if (_status != null)
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: ResultBox(text: _status!, busy: _busy),
-                  ),
-                SwitchListTile(
-                  secondary: const Icon(Icons.pause_circle_outline),
-                  title: const Text('Pause TaskBot'),
-                  subtitle: const Text(
-                    'Stop checking SMS and emails for now. When you turn this '
-                    'off again, TaskBot catches up on the last 2 days.',
-                  ),
-                  value: s.paused,
-                  onChanged: (v) => _update(s.copyWith(paused: v)),
+      body: SafeArea(
+        bottom: false,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 40),
+          children: [
+            Text('Settings', style: displayStyle(context)),
+            const SizedBox(height: 8),
+            Text(
+              'Every change is saved right away.',
+              style: TextStyle(color: p.soft),
+            ),
+            const SizedBox(height: 22),
+            _pauseBlock(s),
+            _section('What TaskBot reads', [
+              _toggle(
+                'SMS and chat messages',
+                'New texts and RCS chats, from Google Messages or Samsung '
+                    'Messages notifications.',
+                s.smsOn,
+                (v) => _update(s.copyWith(smsOn: v)),
+              ),
+              _row(
+                'Notification access',
+                subtitle: 'Needed to see new SMS and chats.',
+                value: chatOn ? 'On' : 'Off',
+                valueColor: chatOn ? p.ok : p.warn,
+                onTap: chatOn
+                    ? SmsSource.openAccess
+                    : () => explainMessageAccess(context),
+              ),
+              _toggle(
+                'Gmail',
+                'New emails in your inbox.',
+                s.gmailOn,
+                (v) => _update(s.copyWith(gmailOn: v)),
+              ),
+              _row(
+                'Ignore these senders',
+                subtitle: s.blockedSenders.isEmpty
+                    ? 'None yet'
+                    : s.blockedSenders.join(', '),
+                onTap: () => _editSenders(blocked: true),
+              ),
+            ]),
+            _section('Adding tasks', [
+              _toggle(
+                'Add sure tasks automatically',
+                s.autoAdd
+                    ? 'Sure tasks go straight to Calendar. Unsure ones ask '
+                          'you first.'
+                    : 'TaskBot asks you before adding anything.',
+                s.autoAdd,
+                (v) => _update(s.copyWith(autoAdd: v)),
+              ),
+            ]),
+            _section('Morning summary', [
+              _toggle(
+                'Daily summary',
+                "One notification each morning with today's tasks.",
+                s.digestOn,
+                (v) => _update(s.copyWith(digestOn: v)),
+              ),
+              _row(
+                'Time',
+                value: MaterialLocalizations.of(context).formatTimeOfDay(
+                  TimeOfDay(hour: s.digestHour, minute: s.digestMinute),
                 ),
-                _header('What TaskBot reads'),
-                SwitchListTile(
-                  secondary: const Icon(Icons.sms_outlined),
-                  title: const Text('Read SMS & chat messages'),
-                  subtitle: const Text(
-                    'SMS, plus RCS chats and MMS from Google Messages. When off, '
-                    'messages that arrive are never read, even later.',
-                  ),
-                  value: s.smsOn,
-                  onChanged: (v) => _update(s.copyWith(smsOn: v)),
+                onTap: s.digestOn ? _pickTime : null,
+              ),
+            ]),
+            _section('Keep TaskBot running', [
+              _row(
+                'Battery',
+                subtitle: batteryOk
+                    ? 'TaskBot can run in the background.'
+                    : 'Tap to let TaskBot run in the background.',
+                value: batteryOk ? 'Not restricted' : 'Restricted',
+                valueColor: batteryOk ? p.ok : p.warn,
+                onTap: batteryOk
+                    ? null
+                    : SystemSettings.requestIgnoreBatteryOptimizations,
+              ),
+              _row(
+                'Phone power settings',
+                subtitle:
+                    'If TaskBot still stops: App info → Battery → '
+                    'Unrestricted. On Samsung, also add it to Never '
+                    'sleeping apps.',
+                onTap: SystemSettings.openVivoBackgroundSettings,
+              ),
+            ]),
+            _section('Account', [
+              _row(
+                _email ?? 'Not signed in',
+                subtitle: 'Google account for Gmail and Calendar.',
+                trailing: _email == null
+                    ? FilledButton(
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(0, 40),
+                        ),
+                        onPressed: _signIn,
+                        child: const Text('Sign in'),
+                      )
+                    : TextButton(
+                        style: TextButton.styleFrom(foregroundColor: p.soft),
+                        onPressed: _signOut,
+                        child: const Text('Sign out'),
+                      ),
+              ),
+              if (!ApiKeyStore.builtIn || _devOptions)
+                _row(
+                  'Gemini API key',
+                  subtitle: _hasKey ? 'Saved on this phone.' : 'Not added yet.',
+                  value: _hasKey ? 'Saved' : 'Missing',
+                  valueColor: _hasKey ? p.ok : p.bad,
+                  onTap: () => _open(const GeminiKeyScreen()),
                 ),
-                ListTile(
-                  leading: Icon(
-                    _chatAccess == true
-                        ? Icons.mark_chat_read_outlined
-                        : Icons.chat_bubble_outline,
-                  ),
-                  title: Text(
-                    _chatAccess == true
-                        ? 'Chat notifications: on'
-                        : 'Chat notifications: off',
-                  ),
-                  subtitle: const Text(
-                    'Google Messages does not always share RCS chats with '
-                    'other apps. With this on, TaskBot reads new chats from '
-                    'their notification. Tap to change (Notification access).',
-                  ),
-                  onTap: TaskbotMms.openNotificationAccess,
+            ]),
+            _section('Showing TaskBot to others', [
+              ValueListenableBuilder<bool>(
+                valueListenable: UiPrefs.demo,
+                builder: (context, demo, _) => _toggle(
+                  'Demo mode',
+                  'Home and Activity show sample tasks, so your real '
+                      'messages stay private. TaskBot keeps working.',
+                  demo,
+                  UiPrefs.setDemo,
                 ),
-                SwitchListTile(
-                  secondary: const Icon(Icons.mail_outline),
-                  title: const Text('Read Gmail'),
-                  subtitle: const Text(
-                    'When off, emails that arrive are never read, even later.',
-                  ),
-                  value: s.gmailOn,
-                  onChanged: (v) => _update(s.copyWith(gmailOn: v)),
+              ),
+            ]),
+            _section('About', [
+              _row('How TaskBot uses your data', onTap: _showPrivacy),
+              if (kPrivacyPolicyUrl.isNotEmpty)
+                _row(
+                  'Privacy policy',
+                  onTap: () => SystemSettings.openUrl(kPrivacyPolicyUrl),
                 ),
-                ListTile(
-                  leading: const Icon(Icons.block),
-                  title: const Text('Ignore these senders'),
-                  subtitle: Text(
-                    s.blockedSenders.isEmpty
-                        ? 'None'
-                        : s.blockedSenders.join(', '),
-                  ),
-                  trailing: const Icon(Icons.edit),
-                  onTap: () => _editSenders(blocked: true),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.verified_outlined),
-                  title: const Text('Always check these senders'),
-                  subtitle: Text(
-                    s.allowedSenders.isEmpty
-                        ? 'None (for SMS senders that end in -P)'
-                        : s.allowedSenders.join(', '),
-                  ),
-                  trailing: const Icon(Icons.edit),
-                  onTap: () => _editSenders(blocked: false),
-                ),
-                _header('Adding tasks'),
-                SwitchListTile(
-                  secondary: const Icon(Icons.auto_awesome),
-                  title: const Text('Add sure tasks automatically'),
-                  subtitle: Text(
-                    s.autoAdd
-                        ? 'Tasks TaskBot is sure about go straight to '
-                              'Calendar. Unsure ones ask you first.'
-                        : 'TaskBot asks you (Add / Dismiss) before adding '
-                              'anything.',
-                  ),
-                  value: s.autoAdd,
-                  onChanged: (v) => _update(s.copyWith(autoAdd: v)),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.psychology_outlined),
-                  title: const Text('AI model'),
-                  subtitle: Text(kGeminiModels[s.model] ?? s.model),
-                  trailing: const Icon(Icons.chevron_right),
+              _row(
+                'Delete saved data',
+                subtitle: 'Activity, waiting tasks and logs on this phone.',
+                onTap: _deleteData,
+              ),
+              _row(
+                'Run setup again',
+                subtitle: 'The welcome pages and setup steps.',
+                onTap: () =>
+                    _open(OnboardingScreen(onDone: Navigator.of(context).pop)),
+              ),
+              _row(
+                'Version',
+                value: kAppVersion,
+                onTap: _tapVersion,
+                arrow: false,
+              ),
+            ]),
+            if (_devOptions)
+              _section('Developer options', [
+                _row(
+                  'AI model',
+                  subtitle: kGeminiModels[s.model] ?? s.model,
                   onTap: _busy ? null : _pickModel,
                 ),
-                _header('Morning summary'),
-                SwitchListTile(
-                  secondary: const Icon(Icons.wb_sunny_outlined),
-                  title: const Text('Daily summary'),
-                  subtitle: const Text(
-                    "One notification each morning with today's tasks.",
-                  ),
-                  value: s.digestOn,
-                  onChanged: (v) => _update(s.copyWith(digestOn: v)),
+                _row(
+                  'Always check these senders',
+                  subtitle: s.allowedSenders.isEmpty
+                      ? 'None (for SMS senders that end in -P)'
+                      : s.allowedSenders.join(', '),
+                  onTap: () => _editSenders(blocked: false),
                 ),
-                ListTile(
-                  enabled: s.digestOn,
-                  leading: const Icon(Icons.schedule),
-                  title: const Text('Time'),
-                  subtitle: Text(
-                    MaterialLocalizations.of(context).formatTimeOfDay(
-                      TimeOfDay(hour: s.digestHour, minute: s.digestMinute),
-                    ),
-                  ),
-                  trailing: const Icon(Icons.edit),
-                  onTap: _pickTime,
-                ),
-                ListTile(
-                  leading: const Icon(Icons.notifications_active_outlined),
-                  title: const Text('Send the summary now (test)'),
+                _row(
+                  'Send the morning summary now',
                   onTap: _busy ? null : _testDigest,
                 ),
-                _header('Keep TaskBot running'),
-                ListTile(
-                  leading: Icon(
-                    _batteryOk == true
-                        ? Icons.check_circle
-                        : Icons.battery_alert,
-                    color: _batteryOk == true ? Colors.green : Colors.orange,
+                _row(
+                  'Background log',
+                  subtitle: 'Every background run.',
+                  onTap: () => _open(const BackgroundLogScreen()),
+                ),
+                _row('Open App info', onTap: SystemSettings.openAppInfo),
+                Theme(
+                  data: Theme.of(
+                    context,
+                  ).copyWith(dividerColor: Colors.transparent),
+                  child: ExpansionTile(
+                    tilePadding: EdgeInsets.zero,
+                    childrenPadding: const EdgeInsets.only(left: 16),
+                    shape: const Border(),
+                    collapsedShape: const Border(),
+                    iconColor: p.ink,
+                    collapsedIconColor: p.soft,
+                    title: const Text(
+                      'Test screens',
+                      style: TextStyle(fontWeight: FontWeight.w500),
+                    ),
+                    children: [
+                      for (final (name, screen) in [
+                        ('Google sign-in test', const Phase1Screen()),
+                        ('Gemini test messages', const Phase2Screen()),
+                        ('Gmail sync', const Phase3Screen()),
+                        ('Messages (test)', const Phase4Screen()),
+                        ('Background sync', const Phase5Screen()),
+                      ])
+                        _row(name, onTap: () => _open(screen)),
+                    ],
                   ),
-                  title: Text(
-                    _batteryOk == true
-                        ? 'Battery: not restricted'
-                        : 'Battery: restricted (TaskBot may be stopped)',
-                  ),
-                  trailing: _batteryOk == true
-                      ? null
-                      : TextButton(
-                          onPressed:
-                              SystemSettings.requestIgnoreBatteryOptimizations,
-                          child: const Text('Allow'),
-                        ),
                 ),
-                ListTile(
-                  leading: const Icon(Icons.power_settings_new),
-                  title: const Text('Open power settings'),
-                  subtitle: const Text(
-                    'vivo: turn TaskBot on. Samsung: opens App info; also '
-                    'add TaskBot to Battery → Background usage limits → '
-                    'Never sleeping apps.',
-                  ),
-                  onTap: SystemSettings.openVivoBackgroundSettings,
-                ),
-                ListTile(
-                  leading: const Icon(Icons.info_outline),
-                  title: const Text('Open App info'),
-                  onTap: SystemSettings.openAppInfo,
-                ),
-                _header('Account'),
-                ListTile(
-                  leading: const Icon(Icons.account_circle_outlined),
-                  title: Text(_email ?? 'Not signed in'),
-                  subtitle: const Text('Google account for Gmail and Calendar'),
-                  trailing: _email == null
-                      ? FilledButton(
-                          onPressed: _signIn,
-                          child: const Text('Sign in'),
-                        )
-                      : TextButton(
-                          onPressed: _signOut,
-                          child: const Text('Sign out'),
-                        ),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.key_outlined),
-                  title: const Text('Gemini API key'),
-                  subtitle: const Text('Change or test your key'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _open(const Phase2Screen()),
-                ),
-                ExpansionTile(
-                  leading: const Icon(Icons.build_outlined),
-                  title: const Text('Setup & test screens'),
-                  children: [
-                    ListTile(
-                      title: const Text('1 · Google sign-in test'),
-                      onTap: () => _open(const Phase1Screen()),
-                    ),
-                    ListTile(
-                      title: const Text('2 · Gemini key & test messages'),
-                      onTap: () => _open(const Phase2Screen()),
-                    ),
-                    ListTile(
-                      title: const Text('3 · Gmail sync'),
-                      onTap: () => _open(const Phase3Screen()),
-                    ),
-                    ListTile(
-                      title: const Text('4 · SMS (permission & simulate)'),
-                      onTap: () => _open(const Phase4Screen()),
-                    ),
-                    ListTile(
-                      title: const Text('5 · Background sync'),
-                      onTap: () => _open(const Phase5Screen()),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 24),
-              ],
+                _row('Hide developer options', onTap: _hideDevOptions),
+              ]),
+            const SizedBox(height: 40),
+            Center(
+              child: Column(
+                children: [
+                  const AppLogo(size: 26),
+                  const SizedBox(height: 10),
+                  MonoLabel('TaskBot · $kAppVersion', size: 10),
+                ],
+              ),
             ),
+          ],
+        ),
+      ),
     );
   }
 
-  Widget _header(String text) => Padding(
-    padding: const EdgeInsets.fromLTRB(16, 20, 16, 4),
-    child: Text(
-      text,
-      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-        color: Theme.of(context).colorScheme.primary,
+  /// The big on/off block at the top.
+  Widget _pauseBlock(AppSettings s) {
+    final p = Palette.of(context);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(18, 16, 12, 16),
+      decoration: BoxDecoration(
+        color: p.surface,
+        border: Border.all(color: p.line),
+        borderRadius: BorderRadius.circular(14),
       ),
-    ),
-  );
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                StatusLine(
+                  s.paused ? 'Paused' : 'Running',
+                  s.paused ? p.warn : p.ok,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  s.paused ? 'TaskBot is paused.' : 'TaskBot is on.',
+                  style: displayStyle(context, size: 28),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Pause to stop checking for now. When you turn it back on, '
+                  'TaskBot catches up on the last 2 days.',
+                  style: TextStyle(fontSize: 13.5, height: 1.4, color: p.soft),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Switch(
+            value: !s.paused,
+            onChanged: (on) => _update(s.copyWith(paused: !on)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// A labelled group of rows with hairlines between them.
+  Widget _section(String title, List<Widget> rows) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SectionLabel(title, top: 34),
+        for (final (i, r) in rows.indexed) ...[if (i > 0) const Divider(), r],
+      ],
+    );
+  }
+
+  /// One setting: a title, an optional note, and a value, button or arrow.
+  Widget _row(
+    String title, {
+    String? subtitle,
+    String? value,
+    Color? valueColor,
+    Widget? trailing,
+    VoidCallback? onTap,
+    bool arrow = true,
+  }) {
+    final p = Palette.of(context);
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 14),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  if (subtitle != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          height: 1.4,
+                          color: p.soft,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (value != null) ...[
+              const SizedBox(width: 12),
+              MonoLabel(value, color: valueColor ?? p.ink, size: 10.5),
+            ],
+            if (trailing != null) ...[const SizedBox(width: 8), trailing],
+            if (trailing == null && onTap != null && arrow) ...[
+              const SizedBox(width: 10),
+              Icon(Icons.arrow_forward, size: 17, color: p.soft),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// A setting with an on/off switch. Tapping the row flips it too.
+  Widget _toggle(
+    String title,
+    String subtitle,
+    bool value,
+    ValueChanged<bool> onChanged,
+  ) {
+    return _row(
+      title,
+      subtitle: subtitle,
+      onTap: () => onChanged(!value),
+      trailing: Switch(value: value, onChanged: onChanged),
+    );
+  }
 }
 
 /// A box to type a list of senders. Owns its text field, so it's cleaned
@@ -491,11 +718,7 @@ class _SenderListDialogState extends State<_SenderListDialog> {
         children: [
           Text(widget.help),
           const SizedBox(height: 12),
-          TextField(
-            controller: _controller,
-            maxLines: 3,
-            decoration: const InputDecoration(border: OutlineInputBorder()),
-          ),
+          TextField(controller: _controller, maxLines: 3),
         ],
       ),
       actions: [

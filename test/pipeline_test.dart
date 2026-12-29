@@ -63,45 +63,6 @@ void main() {
     });
   });
 
-  group('SMS ids', () {
-    final sent = DateTime(2026, 11, 18, 10, 30).millisecondsSinceEpoch;
-    test('live SMS and the same SMS from the inbox get the same id', () {
-      // Live: long SMS parts are trimmed and joined; inbox keeps the spaces.
-      final live = smsMessageId(
-        'JD-HDFCBK-S',
-        'Your bill is due on25 Nov',
-        sent,
-      );
-      final inbox = smsMessageId(
-        'JD-HDFCBK-S',
-        'Your bill is due on 25 Nov ',
-        sent + 900,
-      );
-      expect(live, inbox);
-    });
-    test('different SMS get different ids', () {
-      final a = smsMessageId('JD-HDFCBK-S', 'Bill due 25 Nov', sent);
-      expect(smsMessageId('JD-HDFCBK-S', 'Bill due 26 Nov', sent), isNot(a));
-      expect(smsMessageId('JD-AXISBK-S', 'Bill due 25 Nov', sent), isNot(a));
-      final nextDay = sent + const Duration(days: 1).inMilliseconds;
-      expect(smsMessageId('JD-HDFCBK-S', 'Bill due 25 Nov', nextDay), isNot(a));
-    });
-    test('job data round-trips', () {
-      final m = InputMessage(
-        id: 'sms_abc',
-        source: 'sms',
-        from: 'Ravi',
-        receivedAt: DateTime.fromMillisecondsSinceEpoch(sent),
-        body: 'Meeting tomorrow 4pm',
-      );
-      final back = smsFromTaskData(smsToTaskData(m));
-      expect(back.id, m.id);
-      expect(back.from, m.from);
-      expect(back.body, m.body);
-      expect(back.receivedAt, m.receivedAt);
-    });
-  });
-
   group('TaskTimes', () {
     ExtractedTask task(String start, String? end, {bool allDay = false}) =>
         ExtractedTask.fromJson({
@@ -493,46 +454,6 @@ void phase6Tests() {
 }
 
 void chatMessageTests() {
-  InputMessage sms(String id, int ms) => InputMessage(
-    id: id,
-    source: 'sms',
-    from: 'x',
-    receivedAt: DateTime.fromMillisecondsSinceEpoch(ms),
-    body: 'b',
-  );
-
-  test('RCS chat gets the same id as the same text sent as SMS', () {
-    final sent = DateTime(2026, 12, 12, 12, 5).millisecondsSinceEpoch;
-    final chat = mmsToInputMessage(
-      MmsMessage(
-        dateMs: sent + 2000,
-        dateSentMs: sent,
-        from: '+919800000000',
-        text: 'Kal 5 baje meeting',
-      ),
-    );
-    expect(chat.id, smsMessageId('+919800000000', 'Kal 5 baje meeting', sent));
-    expect(chat.source, 'sms');
-    expect(chat.receivedAt.millisecondsSinceEpoch, sent + 2000);
-  });
-
-  test('chat with no sent time uses its received time for the id', () {
-    final at = DateTime(2026, 12, 12, 12, 9).millisecondsSinceEpoch;
-    final chat = mmsToInputMessage(
-      MmsMessage(dateMs: at, dateSentMs: 0, from: 'A', text: 'hi'),
-    );
-    expect(chat.id, smsMessageId('A', 'hi', at));
-  });
-
-  test('mergeInbox: newer than bookmark only, each id once, oldest first', () {
-    final merged = mergeInbox(
-      [sms('a', 3000), sms('b', 1000), sms('old', 500)],
-      [sms('c', 2000), sms('a', 3000), sms('same-second', 900)],
-      900,
-    );
-    expect(merged.map((m) => m.id), ['b', 'c', 'a']);
-  });
-
   test('chat notification: id is the text key, spaces and sender ignored', () {
     final at = DateTime(2026, 12, 12, 14, 24).millisecondsSinceEpoch;
     final chat = chatNoticeToInputMessage(
@@ -555,12 +476,13 @@ void chatMessageTests() {
       body: body,
     );
     final t = DateTime(2026, 12, 12, 10).millisecondsSinceEpoch;
-    final inbox = [m('mms1', 'meeting at 5', t + 5000), m('done', 'old', t)];
-    final notices = [
-      m('n1', 'meeting  at 5', t + 4000), // same chat as mms1
+    final messages = [
+      m('n1', 'meeting at 5', t + 5000),
+      m('done', 'old', t),
+      m('n1b', 'meeting  at 5', t + 4000), // the same message again
       m('n2', 'call Ravi', t + 1000),
     ];
-    final out = pendingMessages(inbox, notices, (x) => x.id == 'done');
-    expect(out.map((x) => x.id), ['n2', 'mms1']);
+    final out = pendingMessages(messages, (x) => x.id == 'done');
+    expect(out.map((x) => x.id), ['n2', 'n1']);
   });
 }

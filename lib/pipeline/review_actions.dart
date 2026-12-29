@@ -6,6 +6,7 @@ import 'package:workmanager/workmanager.dart';
 
 import '../background/background.dart';
 import '../notify/notification_service.dart';
+import '../system/logs.dart';
 import 'review_store.dart';
 import 'sync_pipeline.dart';
 
@@ -27,6 +28,7 @@ void onNotificationResponse(NotificationResponse r) {
 /// so the real work is handed to a WorkManager job.
 @pragma('vm:entry-point')
 void onNotificationResponseBackground(NotificationResponse r) async {
+  quietLogsInRelease();
   DartPluginRegistrant.ensureInitialized();
   final id = r.payload;
   final action = r.actionId;

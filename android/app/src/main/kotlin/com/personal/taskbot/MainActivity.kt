@@ -42,6 +42,9 @@ class MainActivity : FlutterActivity() {
                         result.success(tryStart(vivo) || openAppInfo())
                     }
                     "openAppInfo" -> result.success(openAppInfo())
+                    "openUrl" -> result.success(
+                        tryStart(Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url") ?: "")))
+                    )
                     else -> result.notImplemented()
                 }
             }

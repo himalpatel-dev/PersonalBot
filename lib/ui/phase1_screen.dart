@@ -5,6 +5,7 @@ import 'package:workmanager/workmanager.dart';
 import '../auth/google_auth.dart';
 import '../background/background.dart';
 import '../calendar/calendar_service.dart';
+import '../data/vault.dart';
 import 'widgets.dart';
 
 /// Phase 1 tests (all passed on 2026-11-18). Kept so the background test
@@ -44,7 +45,8 @@ class _Phase1ScreenState extends State<Phase1Screen>
 
   Future<void> _refresh() async {
     final email = await GoogleAuth.savedEmail();
-    final bg = await SharedPreferencesAsync().getString(kBgResultKey);
+    final stored = await SharedPreferencesAsync().getString(kBgResultKey);
+    final bg = stored == null ? null : await Vault.open(stored);
     if (!mounted) return;
     setState(() {
       _email = email;

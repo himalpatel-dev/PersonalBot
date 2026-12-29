@@ -4,6 +4,7 @@ import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../calendar/calendar_service.dart';
+import '../data/vault.dart';
 import 'dedupe.dart';
 import 'extractor.dart';
 
@@ -46,7 +47,7 @@ class ReviewEntry {
 }
 
 /// Saves review tasks on the phone (they must survive the app being closed,
-/// because the [Add] button may be tapped hours later).
+/// because the [Add] button may be tapped hours later). Encrypted ([Vault]).
 class ReviewStore {
   static const _kKey = 'review_tasks';
   static const _maxEntries = 50;
@@ -60,14 +61,23 @@ class ReviewStore {
 
   /// Oldest first.
   static Future<List<ReviewEntry>> list() async {
-    final raw = await SharedPreferencesAsync().getString(_kKey);
-    if (raw == null) return [];
+    final stored = await SharedPreferencesAsync().getString(_kKey);
+    if (stored == null) return [];
+    final raw = await Vault.open(stored);
+    if (raw == null) return []; // can't be decrypted
     try {
       final cutoff = DateTime.now().subtract(_maxAge);
-      return (jsonDecode(raw) as List)
+      final entries = (jsonDecode(raw) as List)
           .map((e) => ReviewEntry.fromJson(Map<String, dynamic>.from(e as Map)))
           .where((e) => e.createdAt.isAfter(cutoff))
           .toList();
+      // Saved before encryption existed: encrypt it now (once).
+      if (!Vault.isSealed(stored)) {
+        try {
+          await _save(entries);
+        } catch (_) {}
+      }
+      return entries;
     } catch (_) {
       return [];
     }
@@ -124,9 +134,12 @@ class ReviewStore {
     return a.overlaps(b);
   }
 
-  static Future<void> _save(List<ReviewEntry> entries) =>
+  /// Deletes every waiting task (used when you sign out).
+  static Future<void> clear() => SharedPreferencesAsync().remove(_kKey);
+
+  static Future<void> _save(List<ReviewEntry> entries) async =>
       SharedPreferencesAsync().setString(
         _kKey,
-        jsonEncode([for (final e in entries) e.toJson()]),
+        await Vault.seal(jsonEncode([for (final e in entries) e.toJson()])),
       );
 }

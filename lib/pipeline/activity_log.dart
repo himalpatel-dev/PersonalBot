@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../data/vault.dart';
 import 'extractor.dart';
 import 'prefilter.dart' show kOtpReason;
 
@@ -115,22 +116,24 @@ class ActivityLog {
       File('${(await getApplicationSupportDirectory()).path}/$_fileName');
 
   /// Never throws: a log problem must not stop the sync.
+  /// Each line is encrypted ([Vault]); if that fails, nothing is saved.
   static Future<void> addAll(List<ActivityEntry> entries) async {
     if (entries.isEmpty) return;
     try {
+      final lines = await Vault.sealAll([
+        for (final e in entries) jsonEncode(e.toJson()),
+      ]);
       final f = await _file();
-      // One JSON object per line; appending is safe even if the app and a
-      // background job write at about the same time.
+      // One encrypted JSON object per line; appending is safe even if the
+      // app and a background job write at about the same time.
       await f.writeAsString(
-        entries.map((e) => '${jsonEncode(e.toJson())}\n').join(),
+        lines.map((l) => '$l\n').join(),
         mode: FileMode.append,
         flush: true,
       );
       if (await f.length() > _maxBytes) {
-        final lines = await f.readAsLines();
-        final keep = lines.length > _keep
-            ? lines.sublist(lines.length - _keep)
-            : lines;
+        final all = await f.readAsLines();
+        final keep = all.length > _keep ? all.sublist(all.length - _keep) : all;
         await f.writeAsString('${keep.join('\n')}\n', flush: true);
       }
     } catch (e) {
@@ -143,9 +146,14 @@ class ActivityLog {
     try {
       final f = await _file();
       if (!await f.exists()) return [];
+      final raw = [
+        for (final l in await f.readAsLines())
+          if (l.trim().isNotEmpty) l,
+      ];
+      final plain = await Vault.openAll(raw);
       final out = <ActivityEntry>[];
-      for (final line in await f.readAsLines()) {
-        if (line.trim().isEmpty) continue;
+      for (final line in plain) {
+        if (line == null) continue; // can't be decrypted
         try {
           out.add(
             ActivityEntry.fromJson(
@@ -156,10 +164,27 @@ class ActivityLog {
           // A half-written line (app killed while writing): skip it.
         }
       }
+      if (raw.any((l) => !Vault.isSealed(l))) await _encryptOld(f, raw);
       return out.reversed.toList();
     } catch (e) {
       debugPrint('TaskBot: could not read the activity log: $e');
       return [];
+    }
+  }
+
+  /// Lines saved before encryption existed: encrypt them now (once).
+  static Future<void> _encryptOld(File f, List<String> raw) async {
+    try {
+      final old = [
+        for (final l in raw)
+          if (!Vault.isSealed(l)) l,
+      ];
+      final sealed = await Vault.sealAll(old);
+      var i = 0;
+      final lines = [for (final l in raw) Vault.isSealed(l) ? l : sealed[i++]];
+      await f.writeAsString('${lines.join('\n')}\n', flush: true);
+    } catch (_) {
+      // Try again next time.
     }
   }
 

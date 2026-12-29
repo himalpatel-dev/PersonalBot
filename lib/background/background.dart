@@ -1,25 +1,24 @@
 import 'dart:ui' show DartPluginRegistrant;
 
-import 'package:another_telephony/telephony.dart' show SmsMessage;
 import 'package:flutter/foundation.dart';
 import 'package:googleapis/gmail/v1.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 
 import '../auth/google_auth.dart';
+import '../data/vault.dart';
 import '../pipeline/review_actions.dart';
 import '../pipeline/sync_pipeline.dart';
-import '../sources/sms_source.dart';
+import '../system/logs.dart';
 import 'digest.dart';
 import 'run_log.dart';
 
 const kGmailTestTask = 'gmailTest';
-const kProcessSmsTask = 'processSms';
 const kPeriodicSyncTask = 'periodicSync';
 const kReviewActionTask = 'reviewAction';
 
-/// Started from Android (ChatJob.java in packages/taskbot_mms) when a chat
-/// notification arrives. Keep the name the same there.
+/// Started from Android (ChatJob.java in packages/taskbot_mms) when an SMS
+/// or chat notification arrives. Keep the name the same there.
 const kChatSyncTask = 'chatSync';
 const kBgResultKey = 'bg_test_result';
 
@@ -32,6 +31,7 @@ const _kPeriodicName = 'taskbot_sync_15min';
 /// app's own code calls it directly.
 @pragma('vm:entry-point')
 void callbackDispatcher() {
+  quietLogsInRelease();
   Workmanager().executeTask((task, inputData) async {
     DartPluginRegistrant.ensureInitialized(); // load plugins in this isolate
     try {
@@ -40,17 +40,10 @@ void callbackDispatcher() {
           await runGmailTest();
         case kPeriodicSyncTask:
           await runPeriodicSync();
-        case kProcessSmsTask when inputData != null:
-          final report = await SyncPipeline.processIncomingSms(
-            smsFromTaskData(inputData),
-            allowUi: false,
-          );
-          await RunLog.add('SMS job', report.summary, ok: !report.hasError);
-          // false = "try again later" (Gemini busy or no internet).
-          // WorkManager then waits a bit longer each time before retrying.
-          return report.messagesFailed == 0;
         case kChatSyncTask:
-          // A chat arrived as a notification: check SMS + chats now.
+          // An SMS or chat arrived as a notification: check messages now.
+          // Not set up yet: the message waits and is checked after sign-in.
+          if (!await _signedInBefore()) return true;
           final report = await SyncPipeline.syncSms(allowUi: false);
           await RunLog.add('Chat job', report.summary, ok: !report.hasError);
           return report.messagesFailed == 0; // false = try again later
@@ -98,8 +91,15 @@ Future<void> runBackgroundSyncNow() => Workmanager().registerOneOffTask(
   outOfQuotaPolicy: OutOfQuotaPolicy.runAsNonExpeditedWorkRequest,
 );
 
+/// Whether someone has signed in to Google on this phone. Before that
+/// (right after installing) background checks have nothing to do, so they
+/// stop quietly instead of showing "Problem" while setup is still going on.
+/// If access stops working later, that IS reported (the email stays saved).
+Future<bool> _signedInBefore() async => await GoogleAuth.savedEmail() != null;
+
 /// The 15-minute job: SMS catch-up, then new Gmail, then log what happened.
 Future<void> runPeriodicSync() async {
+  if (!await _signedInBefore()) return;
   final sms = await SyncPipeline.syncSms(allowUi: false);
   final gmail = await SyncPipeline.runSync(allowUi: false);
   await RunLog.add(
@@ -160,45 +160,15 @@ Future<void> runGmailTest() async {
   }
 
   final line = 'Ran at ${_clock(ranAt)}\n$result';
-  debugPrint('TaskBot BG: $line'); // visible in `adb logcat`
-  await SharedPreferencesAsync().setString(kBgResultKey, line);
+  debugPrint('TaskBot BG: $line'); // visible in `adb logcat` (debug builds)
+  try {
+    // Encrypted: it holds an email subject.
+    await SharedPreferencesAsync().setString(
+      kBgResultKey,
+      await Vault.seal(line),
+    );
+  } catch (_) {}
 }
 
 String _clock(DateTime t) =>
     [t.hour, t.minute, t.second].map((n) => '$n'.padLeft(2, '0')).join(':');
-
-/// Android calls this entry point whenever a new SMS arrives in the background.
-///
-/// Android may stop this SMS handler after about 10 seconds, which is too
-/// short for Gemini + Calendar. So it only hands the SMS to a WorkManager job,
-/// which gets several minutes, waits for internet, and retries on failure.
-@pragma('vm:entry-point')
-void smsBackgroundHandler(SmsMessage message) async {
-  DartPluginRegistrant.ensureInitialized();
-  final msg = smsToInputMessage(message);
-  // Don't print the SMS text: logcat can be read over USB.
-  debugPrint('TaskBot SMS BG: SMS from ${msg.from}, queueing job ${msg.id}');
-  try {
-    // This handler runs in its own Dart isolate, so WorkManager must be
-    // set up here too before it can queue a job.
-    await Workmanager().initialize(callbackDispatcher);
-    await Workmanager().registerOneOffTask(
-      msg.id, // one job per SMS, even if Android delivers it twice
-      kProcessSmsTask,
-      inputData: smsToTaskData(msg),
-      constraints: Constraints(networkType: NetworkType.connected),
-      existingWorkPolicy: ExistingWorkPolicy.keep,
-      expedited: true, // run now, not in a few minutes
-      outOfQuotaPolicy: OutOfQuotaPolicy.runAsNonExpeditedWorkRequest,
-    );
-  } catch (e) {
-    // Could not queue the job: process the SMS right here instead.
-    // If this gets cut off, the next inbox scan still picks it up.
-    debugPrint('TaskBot SMS BG: could not queue job ($e), processing now');
-    try {
-      await SyncPipeline.processIncomingSms(msg, allowUi: false);
-    } catch (e) {
-      debugPrint('TaskBot SMS BG Error: $e');
-    }
-  }
-}

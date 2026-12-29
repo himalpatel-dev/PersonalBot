@@ -1,3 +1,5 @@
+import 'dart:ui' show Color;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
@@ -14,12 +16,32 @@ class NotificationService {
   static const _channelDescription =
       'Notifications when TaskBot finds or adds calendar events.';
 
+  static AndroidFlutterLocalNotificationsPlugin? get _android => _plugin
+      .resolvePlatformSpecificImplementation<
+        AndroidFlutterLocalNotificationsPlugin
+      >();
+
+  /// Whether TaskBot may show notifications.
+  static Future<bool> enabled() async {
+    try {
+      return await _android?.areNotificationsEnabled() ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// Shows Android's "Allow notifications?" popup (Android 13+).
+  static Future<bool> requestPermission() async =>
+      await _android?.requestNotificationsPermission() ?? false;
+
   /// Initialize local notifications plugin and create notification channels.
-  static Future<void> init() async {
+  /// [askPermission]: false on the very first start, so the welcome
+  /// screens can explain why before Android asks.
+  static Future<void> init({bool askPermission = true}) async {
     if (_initialized) return;
 
     const androidSettings = AndroidInitializationSettings(
-      '@mipmap/ic_launcher',
+      '@drawable/ic_stat_taskbot', // white chat bubble with a check
     );
     const initSettings = InitializationSettings(android: androidSettings);
 
@@ -35,11 +57,7 @@ class NotificationService {
     // Request permission on Android 13+. In a background job there is no
     // screen to ask on, so a failure here is fine.
     try {
-      final androidImpl = _plugin
-          .resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin
-          >();
-      await androidImpl?.requestNotificationsPermission();
+      if (askPermission) await requestPermission();
     } catch (e) {
       debugPrint('TaskBot: notification permission request skipped: $e');
     }
@@ -47,10 +65,14 @@ class NotificationService {
     _initialized = true;
   }
 
+  /// Tints the small icon (the app's red-orange accent).
+  static const _brand = Color(0xFFE5482D);
+
   static const _androidDetails = AndroidNotificationDetails(
     _channelId,
     _channelName,
     channelDescription: _channelDescription,
+    color: _brand,
     importance: Importance.high,
     priority: Priority.high,
     showWhen: true,
@@ -67,6 +89,7 @@ class NotificationService {
       _channelId,
       _channelName,
       channelDescription: _channelDescription,
+      color: _brand,
       importance: Importance.high,
       priority: Priority.high,
       onlyAlertOnce: true,
@@ -107,6 +130,7 @@ class NotificationService {
         _channelId,
         _channelName,
         channelDescription: _channelDescription,
+        color: _brand,
         importance: Importance.high,
         priority: Priority.high,
         actions: [
@@ -136,6 +160,16 @@ class NotificationService {
       await _plugin.cancel(id: id);
     } catch (e) {
       debugPrint('TaskBot: could not cancel notification: $e');
+    }
+  }
+
+  /// Removes every TaskBot notification (used when you sign out).
+  static Future<void> cancelAll() async {
+    try {
+      await init();
+      await _plugin.cancelAll();
+    } catch (e) {
+      debugPrint('TaskBot: could not remove notifications: $e');
     }
   }
 

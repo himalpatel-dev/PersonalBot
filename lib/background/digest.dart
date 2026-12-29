@@ -132,7 +132,10 @@ Future<bool> runDigest({bool test = false}) async {
 
   final client = await GoogleAuth.authClient(allowUi: test);
   if (client == null) {
-    await RunLog.add('Daily summary', 'Not signed in to Google', ok: false);
+    // Never signed in (still setting up): nothing to report.
+    if (await GoogleAuth.savedEmail() != null) {
+      await RunLog.add('Daily summary', 'Not signed in to Google', ok: false);
+    }
     if (!test) {
       // Skip today. Without this, a summary that is late (but less than
       // 4 hours late) is planned for "now" again and again, every second.

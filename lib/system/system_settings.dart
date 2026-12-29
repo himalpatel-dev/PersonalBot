@@ -20,4 +20,8 @@ class SystemSettings {
 
   /// Opens TaskBot's App info page in Android settings.
   static Future<void> openAppInfo() => _channel.invokeMethod('openAppInfo');
+
+  /// Opens a web page in the phone's browser.
+  static Future<void> openUrl(String url) =>
+      _channel.invokeMethod('openUrl', {'url': url});
 }

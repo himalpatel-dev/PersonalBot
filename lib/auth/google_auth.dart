@@ -1,7 +1,9 @@
 import 'package:extension_google_sign_in_as_googleapis_auth/extension_google_sign_in_as_googleapis_auth.dart';
+import 'package:flutter/foundation.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
 import 'package:googleapis_auth/googleapis_auth.dart' show AuthClient;
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config.dart';
@@ -27,17 +29,113 @@ class GoogleAuth {
     final account = await GoogleSignIn.instance.authenticate(
       scopeHint: kGoogleScopes,
     );
-    // Popup 2: "Allow TaskBot to read Gmail / manage Calendar events".
-    await account.authorizationClient.authorizeScopes(kGoogleScopes);
+    // Popup 2: "Allow TaskBot to read Gmail / manage its calendar".
+    final auth = await account.authorizationClient.authorizeScopes(
+      kGoogleScopes,
+    );
+    if (!await _tokenWorks(auth.accessToken)) {
+      // The phone remembered a permission that Google has since removed
+      // (e.g. at myaccount.google.com). Forget it and ask again: now
+      // Google shows its permission screens.
+      await _forget(auth.accessToken);
+      await account.authorizationClient.authorizeScopes(kGoogleScopes);
+    }
     // Remember which account, so background jobs can ask for its token.
     await SharedPreferencesAsync().setString(_kEmailKey, account.email);
     return account.email;
   }
 
-  static Future<void> signOut() async {
+  /// Signs out AND removes TaskBot's access to Gmail and Calendar at
+  /// Google (like deleting TaskBot at myaccount.google.com/connections).
+  /// Returns false if Google couldn't be reached to remove the access
+  /// (e.g. no internet); this phone is signed out either way.
+  static Future<bool> signOut() async {
     await init();
-    await GoogleSignIn.instance.signOut();
+    var revoked = false;
+    final email = await savedEmail();
+    if (email != null) {
+      try {
+        // A working token for this account (no popup). null = TaskBot has
+        // no access any more (e.g. it was removed on Google's page).
+        final token = await _workingToken(email);
+        if (token == null) {
+          revoked = true; // nothing left to remove
+        } else {
+          // Google's own "remove access": ends TaskBot's whole permission
+          // for this account, not just this one token.
+          final res = await http.post(
+            Uri.parse('https://oauth2.googleapis.com/revoke'),
+            body: {'token': token},
+          );
+          revoked = res.statusCode == 200;
+          if (!revoked) {
+            debugPrint('TaskBot: revoke answered ${res.statusCode}');
+          }
+          await _forget(token); // and forget it on this phone
+        }
+      } catch (e) {
+        debugPrint('TaskBot: could not remove Google access: $e');
+      }
+    }
+    // The sign-in library's own way, as a second try (it only knows
+    // accounts used since the app started, so it often has nothing to do).
+    try {
+      await GoogleSignIn.instance.disconnect();
+    } catch (e) {
+      debugPrint('TaskBot: disconnect: $e');
+    }
+    try {
+      await GoogleSignIn.instance.signOut();
+    } catch (_) {}
     await SharedPreferencesAsync().remove(_kEmailKey);
+    return revoked;
+  }
+
+  /// This account's token if Google still accepts it, asking the phone for
+  /// a new one once if not. null = no access (no popup is ever shown).
+  static Future<String?> _workingToken(String email) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final tokens = await GoogleSignInPlatform.instance
+          .clientAuthorizationTokensForScopes(
+            ClientAuthorizationTokensForScopesParameters(
+              request: AuthorizationRequestDetails(
+                scopes: kGoogleScopes,
+                userId: null,
+                email: email,
+                promptIfUnauthorized: false,
+              ),
+            ),
+          );
+      final token = tokens?.accessToken;
+      if (token == null) return null;
+      if (await _tokenWorks(token)) return token;
+      await _forget(token);
+    }
+    return null;
+  }
+
+  /// Whether Google still accepts [token]. The phone keeps tokens for a
+  /// while, even after the access was removed at Google. If Google can't
+  /// be asked (no internet), the token is assumed to work.
+  static Future<bool> _tokenWorks(String token) async {
+    try {
+      final res = await http.post(
+        Uri.parse('https://oauth2.googleapis.com/tokeninfo'),
+        body: {'access_token': token},
+      );
+      return res.statusCode != 400; // 400 = invalid or expired
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// Makes the phone forget [token], so it asks Google again next time.
+  static Future<void> _forget(String token) async {
+    try {
+      await GoogleSignInPlatform.instance.clearAuthorizationToken(
+        ClearAuthorizationTokenParams(accessToken: token),
+      );
+    } catch (_) {}
   }
 
   /// Returns an HTTP client that is logged in to Gmail + Calendar.

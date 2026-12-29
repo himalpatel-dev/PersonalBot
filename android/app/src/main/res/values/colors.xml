@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TaskBot colors (same as Palette in lib/ui/theme.dart) -->
+    <color name="taskbot_ink">#17150F</color>
+    <color name="taskbot_paper">#F3EFE6</color>
+    <color name="taskbot_paper_night">#13120F</color>
+    <color name="taskbot_accent">#E5482D</color>
+</resources>

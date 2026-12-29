@@ -6,6 +6,7 @@ import 'package:googleapis/calendar/v3.dart'
     show DetailedApiRequestError, Event;
 import 'package:googleapis_auth/googleapis_auth.dart' show AuthClient;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:taskbot_mms/taskbot_mms.dart';
 
 import '../auth/google_auth.dart';
 import '../calendar/calendar_service.dart';
@@ -16,6 +17,7 @@ import '../sources/gmail_source.dart';
 import '../sources/sms_source.dart';
 import 'activity_log.dart';
 import 'extractor.dart';
+import 'guard.dart';
 import 'prefilter.dart';
 import 'review_store.dart';
 
@@ -105,9 +107,8 @@ class SyncReport {
 /// Message Source → Local Prefilter → Gemini Extraction → Google Calendar → Local Notifications
 class SyncPipeline {
   static const _kHistoryIdKey = 'gmail_history_id';
-  static const _kLastSmsTsKey = 'last_sms_ts';
+  static const _kLastSmsTsKey = 'last_sms_ts'; // old versions only
   static const _kSmsFloorKey = 'sms_floor_ts';
-  static const _kSmsLookBack = Duration(hours: 1);
   static const _kGmailFromNowKey = 'gmail_from_now';
 
   /// Runs the complete Gmail-to-Calendar pipeline.
@@ -153,8 +154,8 @@ class SyncPipeline {
     });
   }
 
-  /// SMS catch-up: checks inbox SMS received since the last scan,
-  /// at most [count] per run (oldest first).
+  /// Checks new SMS and chat messages seen in notifications (the last 2
+  /// days at most), at most [count] per run (oldest first).
   static Future<SyncReport> syncSms({
     int count = 25,
     bool allowUi = true,
@@ -166,34 +167,16 @@ class SyncPipeline {
       final prefs = SharedPreferencesAsync();
       final ledger = await _Ledger.load();
 
-      // First scan ever: only the last 2 days, so old SMS about things
-      // that already happened don't become calendar events.
-      final bookmark = await prefs.getInt(_kLastSmsTsKey);
-      final since =
-          bookmark ??
-          DateTime.now()
-              .subtract(const Duration(days: 2))
-              .millisecondsSinceEpoch;
-
-      // RCS chats are stamped with the time they were SENT, so one that
-      // arrives late can be older than the bookmark. Look back a little;
-      // the ledger skips what is already done. Never before the moment
-      // SMS reading was turned back on in Settings (the floor).
+      // Never before the moment SMS reading was turned back on (or the
+      // limit set when you resumed after a long pause): the floor.
       final floor = await prefs.getInt(_kSmsFloorKey) ?? 0;
-      final readFrom = bookmark == null
-          ? since
-          : max(since - _kSmsLookBack.inMilliseconds, floor);
-
-      // SMS plus RCS chats / MMS (Google Messages keeps RCS in the MMS inbox).
-      final inbox = await SmsSource.fetchInboxWithChats(sinceDateMs: readFrom);
-      // Plus chats Google Messages only showed as a notification.
-      final notices = await SmsSource.fetchChatNotices(
-        sinceMs: max(
-          DateTime.now().subtract(const Duration(days: 2)).millisecondsSinceEpoch,
-          floor,
-        ),
+      final twoDaysAgo = DateTime.now()
+          .subtract(const Duration(days: 2))
+          .millisecondsSinceEpoch;
+      final messages = await SmsSource.fetchMessages(
+        sinceMs: max(twoDaysAgo, floor),
       );
-      final pending = pendingMessages(inbox, notices, ledger.isDoneMsg);
+      final pending = pendingMessages(messages, ledger.isDoneMsg);
       final thisRun = pending.take(count).toList();
 
       final outcome = await _processMessages(
@@ -204,17 +187,6 @@ class SyncPipeline {
         ledger: ledger,
         settings: settings,
       );
-
-      // Move the SMS bookmark to just before the oldest SMS that is not
-      // finished yet, so it is picked up again next time.
-      if (inbox.isNotEmpty) {
-        final waiting = inbox.where((m) => !ledger.isDoneMsg(m));
-        final newTs = waiting.isEmpty
-            ? inbox.last.receivedAt.millisecondsSinceEpoch
-            : waiting.first.receivedAt.millisecondsSinceEpoch - 1;
-        if (newTs > since) await prefs.setInt(_kLastSmsTsKey, newTs);
-      }
-
       return outcome.toReport(
         'SMS',
         moreWaiting: pending.length > thisRun.length,
@@ -222,10 +194,9 @@ class SyncPipeline {
     });
   }
 
-  /// Processes one SMS right away (live listener, background job, or test).
+  /// Processes one message right away (the developer test screen).
   /// If [SyncReport.messagesFailed] > 0, it should be tried again later.
-  /// While paused it does nothing: the SMS is caught up after you resume.
-  static Future<SyncReport> processIncomingSms(
+  static Future<SyncReport> processMessageNow(
     InputMessage message, {
     bool allowUi = false,
   }) async {
@@ -273,13 +244,47 @@ class SyncPipeline {
     await _Ledger.clear();
   }
 
-  /// SMS was turned back on in Settings: only read SMS from now on.
-  /// The floor stops the RCS look-back from reaching before this moment.
-  static Future<void> readSmsFromNow() async {
+  /// SMS was turned back on in Settings: only read messages from now on.
+  static Future<void> readSmsFromNow() => SharedPreferencesAsync().setInt(
+    _kSmsFloorKey,
+    DateTime.now().millisecondsSinceEpoch,
+  );
+
+  /// Google sign-in (with its popups; only from a button tap). If Gmail
+  /// should be read "from now on" (after a sign-out, or when it was turned
+  /// back on), "now" is this moment: an email that arrives right after
+  /// signing in is read, not skipped as old.
+  static Future<String> signInAndStartGmail() async {
+    final email = await GoogleAuth.signIn();
     final prefs = SharedPreferencesAsync();
-    final now = DateTime.now().millisecondsSinceEpoch;
-    await prefs.setInt(_kLastSmsTsKey, now);
-    await prefs.setInt(_kSmsFloorKey, now);
+    if (await prefs.getBool(_kGmailFromNowKey) ?? false) {
+      try {
+        final client = await GoogleAuth.authClient(allowUi: false);
+        if (client != null) {
+          try {
+            final id = await GmailSource(client).currentHistoryId();
+            if (id != null) {
+              await prefs.setString(_kHistoryIdKey, id);
+              await prefs.remove(_kGmailFromNowKey);
+            }
+          } finally {
+            client.close();
+          }
+        }
+      } catch (e) {
+        // The first Gmail check sets "now" instead.
+        debugPrint('TaskBot: could not mark the Gmail start: $e');
+      }
+    }
+    return email;
+  }
+
+  /// Signed out: forget where Gmail reading stopped. After the next
+  /// sign-in, only emails that arrive from then on are read.
+  static Future<void> forgetGmail() async {
+    final prefs = SharedPreferencesAsync();
+    await prefs.remove(_kHistoryIdKey);
+    await prefs.setBool(_kGmailFromNowKey, true);
   }
 
   /// Gmail was turned back on in Settings: only read emails from now on
@@ -292,12 +297,8 @@ class SyncPipeline {
   static Future<void> limitSmsCatchUp(Duration maxAge) async {
     final prefs = SharedPreferencesAsync();
     final oldest = DateTime.now().subtract(maxAge).millisecondsSinceEpoch;
-    final ts = await prefs.getInt(_kLastSmsTsKey);
-    if (ts != null && ts < oldest) {
-      await prefs.setInt(_kLastSmsTsKey, oldest);
-      // Also stops the RCS look-back from reaching past [maxAge].
-      await prefs.setInt(_kSmsFloorKey, oldest);
-    }
+    final floor = await prefs.getInt(_kSmsFloorKey) ?? 0;
+    if (floor < oldest) await prefs.setInt(_kSmsFloorKey, oldest);
   }
 
   /// Checks the Gemini key and Google sign-in, then runs [work].
@@ -516,19 +517,53 @@ class SyncPipeline {
     required bool autoAdd,
   }) async {
     out.tasksFound += tasks.length;
-    final batchIds = {for (final m in batch) m.id};
+    final byId = {for (final m in batch) m.id: m};
     final seen = <String, int>{};
+    final perMessage = <String, int>{};
+    final warned = <String>{};
 
-    for (final task in tasks) {
-      final when = TaskTimes.from(task);
+    for (final raw in tasks) {
       // Gemini should echo our message id; if not, and the batch has only
       // one message, it must be that one.
-      final sourceId = batchIds.contains(task.sourceId) || batch.length > 1
-          ? task.sourceId
+      final sourceId = byId.containsKey(raw.sourceId) || batch.length > 1
+          ? raw.sourceId
           : batch.single.id;
       // In the activity log, a task with an unknown message id is listed
       // under the first message of the batch.
-      final logId = batchIds.contains(sourceId) ? sourceId : batch.first.id;
+      final logId = byId.containsKey(sourceId) ? sourceId : batch.first.id;
+      final message = byId[sourceId];
+
+      // Prompt-injection guard (guard.dart): check what the AI returned.
+      final task = cleanTask(
+        raw,
+        sourceText: message == null ? null : _textOf(message),
+      );
+      if (task == null) {
+        out.activity.add(logId, ActivityKind.noTask, 'Ignored: empty task');
+        continue;
+      }
+      if ((perMessage[logId] = (perMessage[logId] ?? 0) + 1) >
+          kMaxTasksPerMessage) {
+        out.activity.add(
+          logId,
+          ActivityKind.noTask,
+          'Ignored (too many tasks in one message): ${_label(task)}',
+        );
+        continue;
+      }
+      // A message that talks to the AI: never add its tasks automatically.
+      final suspicious = message != null
+          ? looksLikeInjection(_textOf(message))
+          : batch.any((m) => looksLikeInjection(_textOf(m)));
+      if (suspicious && warned.add(logId)) {
+        out.activity.add(
+          logId,
+          ActivityKind.review,
+          'Not added automatically: this message seems to give orders to '
+          'the AI',
+        );
+      }
+      final when = TaskTimes.from(task);
 
       if (task.confidence == 'low') {
         out.activity.add(
@@ -556,7 +591,7 @@ class SyncPipeline {
         }
       }
 
-      if (autoAdd && task.confidence == 'high' && when != null) {
+      if (autoAdd && !suspicious && task.confidence == 'high' && when != null) {
         final key = '$sourceId|${task.type}|${when.key}';
         final ordinal = seen[key] = (seen[key] ?? -1) + 1;
         final eventId = CalendarService.eventIdFor(
@@ -574,6 +609,16 @@ class SyncPipeline {
             eventId: eventId,
             source: source,
           );
+        } on EventDeletedBefore {
+          // You deleted it before: ask, don't add it back on our own.
+          out.activity.add(
+            logId,
+            ActivityKind.review,
+            'You deleted this from Calendar before, so it was not added '
+            'again: ${_label(task)}',
+          );
+          await _askUser(task, sourceId, logId, source, out);
+          continue;
         } on DetailedApiRequestError catch (e) {
           // 400 = Calendar didn't accept this task's details: ask the user
           // instead. Anything else (401, 5xx) is temporary.
@@ -596,6 +641,7 @@ class SyncPipeline {
           );
           continue;
         }
+        await TaskbotMms.syncCalendar(); // show it in the calendar app now
         final summary = event.summary ?? task.title;
         out.created.add(summary);
         final niceTime = friendlyTime(task.start);
@@ -616,6 +662,8 @@ class SyncPipeline {
       await _askUser(task, sourceId, logId, source, out);
     }
   }
+
+  static String _textOf(InputMessage m) => '${m.subject ?? ''}\n${m.body}';
 
   /// Saves the task for review and shows [Add] / [Dismiss] buttons.
   static Future<void> _askUser(
@@ -678,11 +726,28 @@ class SyncPipeline {
               when: when,
             ),
             source: entry.source,
+            restoreDeleted: true, // you tapped Add: bring it back if deleted
           );
           if (event == null) {
             result = AddResult.alreadyInCalendar;
           } else {
             result = AddResult.added;
+            await TaskbotMms.syncCalendar();
+            // Show it in Activity and count it in "Added this week".
+            final summary = event.summary ?? entry.task.title;
+            final niceTime = friendlyTime(entry.task.start);
+            await ActivityLog.addAll([
+              ActivityEntry(
+                time: DateTime.now(),
+                source: entry.source,
+                from: 'You tapped Add',
+                preview: entry.task.title,
+                kind: ActivityKind.added,
+                lines: [
+                  'Added: $summary${niceTime.isEmpty ? '' : ' · $niceTime'}',
+                ],
+              ),
+            ]);
             await NotificationService.showTaskAdded(
               title: event.summary ?? entry.task.title,
               source: entry.source,

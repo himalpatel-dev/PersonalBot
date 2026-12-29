@@ -2,9 +2,6 @@ package com.personal.taskbot.mms;
 
 import android.app.Notification;
 import android.app.Person;
-import android.content.ContentResolver;
-import android.database.Cursor;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Parcelable;
@@ -16,15 +13,14 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.regex.Pattern;
 
 /**
- * Sees new-message notifications from the messaging app. Google Messages does
- * not always save RCS chats where other apps can read them, but it always
- * shows a notification, so this is how TaskBot catches those chats.
+ * Sees new-message notifications from the messaging app (Google Messages or
+ * Samsung Messages). This is how TaskBot reads new SMS and RCS chats: it
+ * has no SMS permission. Notifications from other apps are ignored.
  *
- * Only chat messages from other people are kept, and only those that are not
- * in Android's SMS/MMS store (TaskBot already reads those from there).
+ * Only messages from other people are kept, and nothing is kept while
+ * "SMS and chat messages" is off in TaskBot's settings.
  * Needs "Notification access" for TaskBot in Android settings.
  */
 public class ChatNotificationListener extends NotificationListenerService {
@@ -33,9 +29,6 @@ public class ChatNotificationListener extends NotificationListenerService {
             "com.google.android.apps.messaging",
             "com.samsung.android.messaging");
     private static final long WINDOW_MS = 2L * 24 * 60 * 60 * 1000;
-    // Android's regex already counts Unicode spaces as \s (and refuses the
-    // UNICODE_CHARACTER_CLASS flag: it crashed the service).
-    private static final Pattern SPACES = Pattern.compile("\\s+");
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
 
@@ -73,6 +66,7 @@ public class ChatNotificationListener extends NotificationListenerService {
     @SuppressWarnings("deprecation")
     private int save(StatusBarNotification sbn) {
         if (!APPS.contains(sbn.getPackageName())) return 0;
+        if (!ChatQueue.enabled(getApplicationContext())) return 0;
         Notification n = sbn.getNotification();
         if (n == null || n.extras == null) return 0;
         // The "3 new messages" summary repeats the single chats: skip it.
@@ -94,7 +88,6 @@ public class ChatNotificationListener extends NotificationListenerService {
             long time = b.getLong("time");
             if (time <= 0) time = sbn.getPostTime();
             if (time < oldest) continue;
-            if (inStore(body, time)) continue; // TaskBot reads it from there
             if (ChatQueue.add(getApplicationContext(), time, from, body)) added++;
         }
         return added;
@@ -128,38 +121,5 @@ public class ChatNotificationListener extends NotificationListenerService {
             }
         }
         return null;
-    }
-
-    /** True if Android's SMS or MMS inbox already has this text (near [time]). */
-    private boolean inStore(String body, long time) {
-        String want = squash(body);
-        ContentResolver cr = getContentResolver();
-        String[] range = {String.valueOf(time - WINDOW_MS), String.valueOf(time + WINDOW_MS)};
-        try (Cursor c = cr.query(Uri.parse("content://sms/inbox"),
-                new String[]{"body"}, "date >= ? AND date <= ?", range, null)) {
-            while (c != null && c.moveToNext()) {
-                if (want.equals(squash(c.getString(0)))) return true;
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "could not check SMS inbox: " + e);
-        }
-        // MMS dates are in seconds.
-        String[] seconds = {String.valueOf((time - WINDOW_MS) / 1000),
-                String.valueOf((time + WINDOW_MS) / 1000)};
-        try (Cursor c = cr.query(Uri.parse("content://mms/inbox"),
-                new String[]{"_id"}, "date >= ? AND date <= ?", seconds, null)) {
-            while (c != null && c.moveToNext()) {
-                if (want.equals(squash(TaskbotMmsPlugin.readText(cr, c.getLong(0))))) {
-                    return true;
-                }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "could not check MMS inbox: " + e);
-        }
-        return false;
-    }
-
-    private static String squash(String s) {
-        return s == null ? "" : SPACES.matcher(s).replaceAll("");
     }
 }

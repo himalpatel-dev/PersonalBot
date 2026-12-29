@@ -1,6 +1,7 @@
 package com.personal.taskbot.mms;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.util.Log;
 
 import org.json.JSONObject;
@@ -17,9 +18,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Chat messages seen in notifications, saved in the app's private files until
+ * SMS and chat messages seen in notifications, saved in the app's private files until
  * TaskBot checks them. Entries are kept 2 days; TaskBot's "done" list makes
  * sure each one is checked only once, so nothing is ever removed by hand.
+ * Each line is encrypted ({@link Vault}).
  */
 final class ChatQueue {
     private static final String TAG = "TaskbotMms";
@@ -27,8 +29,22 @@ final class ChatQueue {
     private static final long KEEP_MS = 2L * 24 * 60 * 60 * 1000;
     private static final int MAX_ENTRIES = 300;
     private static final Object LOCK = new Object();
+    private static final String PREFS = "taskbot_listener";
+    private static final String ON = "on";
 
     private ChatQueue() {}
+
+    /** False when "SMS and chat messages" is off in TaskBot's settings. */
+    static boolean enabled(Context context) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(ON, true);
+    }
+
+    /** Turns saving on or off. Off also deletes what was saved. */
+    static void setEnabled(Context context, boolean on) {
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        prefs.edit().putBoolean(ON, on).commit();
+        if (!on) clear(context);
+    }
 
     /** All saved messages from the last 2 days, in the order they were saved. */
     static List<JSONObject> readAll(Context context) {
@@ -42,7 +58,9 @@ final class ChatQueue {
                 String line;
                 while ((line = in.readLine()) != null) {
                     try {
-                        JSONObject o = new JSONObject(line);
+                        String plain = Vault.open(context, line);
+                        if (plain == null) continue; // can't be decrypted
+                        JSONObject o = new JSONObject(plain);
                         if (o.optLong("time") >= oldest) out.add(o);
                     } catch (Exception ignored) {
                         // a half-written line: skip it
@@ -80,12 +98,23 @@ final class ChatQueue {
             File tmp = new File(dir, FILE + ".tmp");
             try (Writer w = new OutputStreamWriter(
                     new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
-                for (JSONObject o : all) w.write(o.toString() + "\n");
+                for (JSONObject o : all) w.write(Vault.seal(context, o.toString()) + "\n");
             } catch (Exception e) {
                 Log.w(TAG, "could not save chat queue: " + e);
                 return false;
             }
             return tmp.renameTo(new File(dir, FILE));
+        }
+    }
+
+    /** Deletes every saved chat message (used when you sign out). */
+    static void clear(Context context) {
+        synchronized (LOCK) {
+            File dir = context.getFilesDir();
+            //noinspection ResultOfMethodCallIgnored
+            new File(dir, FILE).delete();
+            //noinspection ResultOfMethodCallIgnored
+            new File(dir, FILE + ".tmp").delete();
         }
     }
 }

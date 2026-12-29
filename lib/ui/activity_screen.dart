@@ -1,44 +1,49 @@
 import 'package:flutter/material.dart';
 
-import '../background/run_log.dart';
 import '../pipeline/activity_log.dart';
+import 'demo_data.dart';
+import 'theme.dart';
+import 'widgets.dart';
 
-/// What TaskBot did: every checked message, and every background run.
+/// What TaskBot did with every message it checked, newest first.
 class ActivityScreen extends StatefulWidget {
   const ActivityScreen({super.key});
 
   @override
-  State<ActivityScreen> createState() => _ActivityScreenState();
+  State<ActivityScreen> createState() => ActivityScreenState();
 }
 
-class _ActivityScreenState extends State<ActivityScreen> {
-  List<ActivityEntry>? _messages;
-  List<RunLogEntry> _runs = [];
+class ActivityScreenState extends State<ActivityScreen> {
+  List<ActivityEntry>? _entries;
   bool _onlyTasks = false;
 
   @override
   void initState() {
     super.initState();
-    _refresh();
+    UiPrefs.demo.addListener(refresh);
+    refresh();
   }
 
-  Future<void> _refresh() async {
-    final messages = await ActivityLog.list();
-    final runs = await RunLog.list();
-    if (!mounted) return;
-    setState(() {
-      _messages = messages;
-      _runs = runs;
-    });
+  @override
+  void dispose() {
+    UiPrefs.demo.removeListener(refresh);
+    super.dispose();
+  }
+
+  Future<void> refresh() async {
+    final entries = UiPrefs.demo.value
+        ? DemoData.activity()
+        : await ActivityLog.list();
+    if (mounted) setState(() => _entries = entries);
   }
 
   Future<void> _clear() async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Clear the message list?'),
+        title: const Text('Clear this list?'),
         content: const Text(
-          'This only clears this list on your phone. '
+          'This only clears the list on your phone. '
           'Nothing is removed from your Calendar.',
         ),
         actions: [
@@ -53,158 +58,221 @@ class _ActivityScreenState extends State<ActivityScreen> {
         ],
       ),
     );
-    if (ok != true) return;
+    if (ok != true || UiPrefs.demo.value) return;
     await ActivityLog.clear();
-    await _refresh();
+    await refresh();
   }
 
   @override
   Widget build(BuildContext context) {
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('Activity'),
-          actions: [
-            IconButton(
-              tooltip: 'Clear the message list',
-              icon: const Icon(Icons.delete_outline),
-              onPressed: _clear,
-            ),
-          ],
-          bottom: const TabBar(
-            tabs: [
-              Tab(text: 'Messages'),
-              Tab(text: 'Background runs'),
-            ],
-          ),
-        ),
-        body: TabBarView(children: [_messagesTab(), _runsTab()]),
-      ),
-    );
-  }
-
-  Widget _messagesTab() {
-    final all = _messages;
-    if (all == null) return const Center(child: CircularProgressIndicator());
-    final shown = _onlyTasks
+    final p = Palette.of(context);
+    final all = _entries;
+    final shown = all == null
+        ? null
+        : _onlyTasks
         ? all
               .where((e) => e.kind.index >= ActivityKind.duplicate.index)
               .toList()
         : all;
-    return RefreshIndicator(
-      onRefresh: _refresh,
-      child: ListView(
-        padding: const EdgeInsets.all(12),
-        children: [
-          const Text(
-            'Every message TaskBot checked, and what it did. '
-            'This list stays on your phone.',
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Only messages with tasks'),
-            value: _onlyTasks,
-            onChanged: (v) => setState(() => _onlyTasks = v),
-          ),
-          if (shown.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(16),
-              child: Text(
-                'Nothing yet. New messages will show up here.',
-                style: TextStyle(fontStyle: FontStyle.italic),
-              ),
-            ),
-          for (final e in shown) _messageTile(e),
-        ],
-      ),
-    );
-  }
-
-  Widget _messageTile(ActivityEntry e) {
-    final (icon, color) = switch (e.kind) {
-      ActivityKind.added => (Icons.event_available, Colors.green),
-      ActivityKind.review => (Icons.help_outline, Colors.orange),
-      ActivityKind.duplicate => (Icons.copy_all, Colors.blueGrey),
-      ActivityKind.retry => (Icons.schedule, Colors.red),
-      ActivityKind.noTask => (Icons.remove_circle_outline, Colors.grey),
-      ActivityKind.skipped => (Icons.block, Colors.grey),
-    };
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(icon, color: color),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+    return Scaffold(
+      body: SafeArea(
+        bottom: false,
+        child: RefreshIndicator(
+          color: p.accent,
+          onRefresh: refresh,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  Text(
-                    '${e.source} · ${e.from}',
-                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  Expanded(
+                    child: Text('Activity', style: displayStyle(context)),
                   ),
-                  if (e.preview.isNotEmpty)
-                    Text(
-                      e.preview,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontStyle: FontStyle.italic),
-                    ),
-                  const SizedBox(height: 4),
-                  for (final line in e.lines) Text(line),
-                  const SizedBox(height: 4),
-                  Text(
-                    _clock(e.time),
-                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  TextButton(
+                    style: TextButton.styleFrom(foregroundColor: p.soft),
+                    onPressed: _clear,
+                    child: const Text('Clear'),
                   ),
                 ],
               ),
-            ),
-          ],
+              const SizedBox(height: 8),
+              Text(
+                'Every message TaskBot read, and what it did with it. '
+                'This list never leaves your phone.',
+                style: TextStyle(color: p.soft, height: 1.45),
+              ),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  _filter('All messages', !_onlyTasks, false),
+                  const SizedBox(width: 22),
+                  _filter('Tasks found', _onlyTasks, true),
+                ],
+              ),
+              Divider(height: 1, color: p.line),
+              if (shown == null)
+                Padding(
+                  padding: const EdgeInsets.all(32),
+                  child: Center(
+                    child: CircularProgressIndicator(color: p.accent),
+                  ),
+                )
+              else if (shown.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.only(top: 28),
+                  child: EmptyNote(
+                    title: 'Nothing here yet.',
+                    text:
+                        'Messages show up here after TaskBot checks them. '
+                        'Pull down to refresh.',
+                  ),
+                )
+              else
+                ..._grouped(shown),
+            ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _runsTab() {
-    return RefreshIndicator(
-      onRefresh: _refresh,
-      child: ListView(
-        padding: const EdgeInsets.all(12),
-        children: [
-          const Text(
-            'Each time TaskBot ran by itself in the background: about every '
-            '15 minutes, for each new SMS, for notification buttons, and '
-            'for the morning summary.',
+  /// A text tab with an accent underline when selected.
+  Widget _filter(String text, bool selected, bool value) {
+    final p = Palette.of(context);
+    return InkWell(
+      onTap: () => setState(() => _onlyTasks = value),
+      child: Container(
+        padding: const EdgeInsets.only(top: 6, bottom: 10),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              color: selected ? p.accent : Colors.transparent,
+              width: 2,
+            ),
           ),
-          const SizedBox(height: 8),
-          if (_runs.isEmpty)
-            const Text(
-              'No background runs yet.',
-              style: TextStyle(fontStyle: FontStyle.italic),
-            ),
-          for (final r in _runs)
-            ListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(
-                r.ok ? Icons.check : Icons.error_outline,
-                color: r.ok ? Colors.green : Colors.red,
-              ),
-              title: Text('${_clock(r.time)} · ${r.kind}'),
-              subtitle: Text(r.summary),
-            ),
-        ],
+        ),
+        child: Text(
+          text,
+          style: TextStyle(
+            fontWeight: FontWeight.w600,
+            color: selected ? p.ink : p.soft,
+          ),
+        ),
       ),
     );
   }
 
+  List<Widget> _grouped(List<ActivityEntry> entries) {
+    final out = <Widget>[];
+    String? lastDay;
+    var first = true;
+    for (final e in entries) {
+      final day = _dayLabel(e.time);
+      if (day != lastDay) {
+        out.add(SectionLabel(day, top: first ? 22 : 30));
+        lastDay = day;
+        first = true;
+      }
+      if (!first) out.add(const Divider(height: 26));
+      out.add(_row(e));
+      first = false;
+    }
+    return out;
+  }
+
+  Widget _row(ActivityEntry e) {
+    final p = Palette.of(context);
+    final (Color color, String label) = switch (e.kind) {
+      ActivityKind.added => (p.ok, 'Added'),
+      ActivityKind.review => (p.warn, 'To review'),
+      ActivityKind.duplicate => (p.soft, 'Already added'),
+      ActivityKind.retry => (p.bad, 'Will retry'),
+      ActivityKind.noTask => (p.soft, 'No task'),
+      ActivityKind.skipped => (p.soft, 'Skipped'),
+    };
+    final showLines =
+        e.kind == ActivityKind.added ||
+        e.kind == ActivityKind.review ||
+        e.kind == ActivityKind.retry;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 62,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: MonoLabel(_clock(e.time), size: 10),
+          ),
+        ),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      e.from,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  MonoLabel(label, color: color, size: 10),
+                ],
+              ),
+              if (e.preview.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 3),
+                  child: Text(
+                    e.preview,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: p.soft, fontSize: 14, height: 1.4),
+                  ),
+                ),
+              if (showLines)
+                for (final line in e.lines)
+                  Container(
+                    margin: const EdgeInsets.only(top: 8),
+                    padding: const EdgeInsets.only(left: 10),
+                    decoration: BoxDecoration(
+                      border: Border(left: BorderSide(color: color, width: 2)),
+                    ),
+                    child: Text(
+                      line,
+                      style: const TextStyle(fontSize: 14, height: 1.35),
+                    ),
+                  ),
+              const SizedBox(height: 6),
+              MonoLabel('via ${e.source}', size: 9.5),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  static const _months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', //
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+
+  static String _dayLabel(DateTime t) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(t.year, t.month, t.day);
+    final diff = today.difference(day).inDays;
+    if (diff == 0) return 'Today';
+    if (diff == 1) return 'Yesterday';
+    return '${t.day} ${_months[t.month - 1]}';
+  }
+
   static String _clock(DateTime t) {
-    String two(int n) => n.toString().padLeft(2, '0');
-    return '${t.day}/${t.month} ${two(t.hour)}:${two(t.minute)}';
+    final h = t.hour % 12 == 0 ? 12 : t.hour % 12;
+    final m = t.minute.toString().padLeft(2, '0');
+    return '$h:$m ${t.hour < 12 ? 'AM' : 'PM'}';
   }
 }

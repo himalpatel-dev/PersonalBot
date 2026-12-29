@@ -1,62 +1,70 @@
 import 'package:flutter/material.dart';
 import 'package:googleapis/calendar/v3.dart' show Event;
+import 'package:taskbot_mms/taskbot_mms.dart';
 
 import '../auth/google_auth.dart';
-import '../background/digest.dart' show dayKey;
 import '../background/run_log.dart';
 import '../calendar/calendar_service.dart';
 import '../data/api_key_store.dart';
 import '../data/app_settings.dart';
 import '../data/settings_changes.dart';
-import '../notify/notification_service.dart';
-import '../pipeline/extractor.dart' show isoWithOffset;
+import '../pipeline/activity_log.dart';
 import '../pipeline/review_actions.dart';
 import '../pipeline/review_store.dart';
 import '../pipeline/sync_pipeline.dart';
-import '../sources/sms_source.dart';
 import '../system/system_settings.dart';
-import 'activity_screen.dart';
-import 'phase2_screen.dart';
-import 'settings_screen.dart';
+import 'demo_data.dart';
+import 'gemini_key_screen.dart';
+import 'disclosures.dart';
+import 'theme.dart';
 import 'widgets.dart';
 
-/// The main screen: anything that needs your attention, tasks waiting for
-/// your review, and TaskBot's tasks for the next 7 days.
+/// The main screen: today's date and numbers, tasks waiting for your
+/// review, and TaskBot's tasks for the next 7 days.
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, this.onShowActivity});
+
+  /// Switches to the Activity tab.
+  final VoidCallback? onShowActivity;
 
   @override
-  State<HomeScreen> createState() => _HomeScreenState();
+  State<HomeScreen> createState() => HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   AppSettings _settings = const AppSettings();
   String? _email;
   bool _hasKey = true;
-  bool _smsPermission = true;
+  bool _chatAccess = true;
   bool? _batteryOk;
   RunLogEntry? _lastRun;
   List<ReviewEntry> _reviews = [];
+  int _addedThisWeek = 0;
+  int _checkedToday = 0;
 
   List<Event>? _upcoming; // null = still loading
   String? _upcomingError;
   int _loadId = 0; // ignore answers from an older load
 
   bool _busy = false;
-  String? _status;
+
+  bool get _demo => UiPrefs.demo.value;
+
+  /// Reloads everything (called when you come back to the Home tab).
+  Future<void> refresh() => _refresh();
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    NotificationService.init();
+    UiPrefs.demo.addListener(_refresh);
     _refresh();
-    _listenForSms();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    UiPrefs.demo.removeListener(_refresh);
     super.dispose();
   }
 
@@ -66,45 +74,36 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) _refresh();
   }
 
-  /// SMS that arrive while TaskBot is open are checked right away.
-  /// (When it's closed, the background handler does this.)
-  Future<void> _listenForSms() async {
-    if (!await SmsSource.hasPermissions()) return;
-    await SmsSource.startListening(
-      onForegroundMessage: (msg) async {
-        final report = await SyncPipeline.processIncomingSms(
-          msg,
-          allowUi: true,
-        );
-        if (!mounted) return;
-        setState(
-          () => _status = '📩 New SMS from ${msg.from}: ${report.summary}',
-        );
-        _refresh();
-      },
-    );
-  }
-
   Future<void> _refresh() async {
     final settings = await AppSettings.load();
     final email = await GoogleAuth.savedEmail();
     final key = await ApiKeyStore.read();
-    final smsPermission = await SmsSource.hasPermissions();
+    bool chatAccess = true;
     bool? battery;
     try {
+      chatAccess = await TaskbotMms.hasNotificationAccess();
       battery = await SystemSettings.isIgnoringBatteryOptimizations();
     } catch (_) {}
     final runs = await RunLog.list();
-    final reviews = await ReviewStore.list();
+    final demo = _demo;
+    final reviews = demo ? DemoData.reviews() : await ReviewStore.list();
+    final activity = demo ? DemoData.activity() : await ActivityLog.list();
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final weekAgo = now.subtract(const Duration(days: 7));
     if (!mounted) return;
     setState(() {
       _settings = settings;
       _email = email;
       _hasKey = key != null && key.isNotEmpty;
-      _smsPermission = smsPermission;
+      _chatAccess = chatAccess;
       _batteryOk = battery;
       _lastRun = runs.firstOrNull;
-      _reviews = reviews.reversed.toList(); // newest first
+      _reviews = demo ? reviews : reviews.reversed.toList(); // newest first
+      _addedThisWeek = activity
+          .where((e) => e.kind == ActivityKind.added && e.time.isAfter(weekAgo))
+          .length;
+      _checkedToday = activity.where((e) => e.time.isAfter(today)).length;
     });
     await _loadUpcoming();
   }
@@ -119,6 +118,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       });
     }
 
+    if (_demo) return show(DemoData.upcoming(), null);
     if (_email == null) {
       return show([], 'Sign in to Google to see your tasks.');
     }
@@ -137,306 +137,480 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         client.close();
       }
     } catch (e) {
-      show([], 'Could not load your Calendar (no internet?).');
+      show([], 'Could not load your Calendar. Check the internet.');
     }
   }
 
   Future<void> _checkNow() async {
-    setState(() {
-      _busy = true;
-      _status = 'Checking new SMS and emails…';
-    });
-    final sms = await SyncPipeline.syncSms(allowUi: true);
-    final gmail = await SyncPipeline.runSync(allowUi: true);
+    setState(() => _busy = true);
+    String message;
+    if (_demo) {
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      message = 'Checked 3 new messages. 1 task added.';
+    } else {
+      final sms = await SyncPipeline.syncSms(allowUi: true);
+      final gmail = await SyncPipeline.runSync(allowUi: true);
+      message =
+          'SMS: ${sms.summary}. Gmail: ${gmail.summary}.'
+          '${sms.moreWaiting ? '\nMore messages are waiting: tap Check again.' : ''}';
+    }
     if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _status =
-          'SMS: ${sms.summary}\nGmail: ${gmail.summary}'
-          '${sms.moreWaiting ? '\nMore SMS are waiting: tap "Check now" again.' : ''}';
-    });
+    setState(() => _busy = false);
+    showMessage(context, message);
     await _refresh();
   }
 
   Future<void> _resume() async {
     await saveSettings(_settings, _settings.copyWith(paused: false));
-    if (!mounted) return;
-    setState(() => _status = '▶️ Resumed. TaskBot is catching up now.');
+    if (mounted) showMessage(context, 'Resumed. TaskBot is catching up now.');
     await _refresh();
   }
 
   Future<void> _review(ReviewEntry e, String action) async {
-    setState(() {
-      _busy = true;
-      _status = action == kActionAdd
-          ? 'Adding "${e.task.title}" to Calendar…'
-          : 'Dismissing…';
-    });
+    final add = action == kActionAdd;
+    if (_demo) {
+      setState(() => _reviews.remove(e));
+      showMessage(
+        context,
+        add ? 'Added "${e.task.title}" to Calendar.' : 'Dismissed.',
+      );
+      return;
+    }
+    setState(() => _busy = true);
     final done = await ReviewActions.apply(e.id, action, allowUi: true);
     if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _status = !done
-          ? '⚠️ Could not add it right now (no internet?). Try again.'
-          : action == kActionAdd
-          ? '✅ Added "${e.task.title}" to Calendar.'
-          : 'Dismissed "${e.task.title}".';
-    });
+    setState(() => _busy = false);
+    showMessage(
+      context,
+      !done
+          ? 'Could not do that right now. Check the internet and try again.'
+          : add
+          ? 'Added "${e.task.title}" to Calendar.'
+          : 'Dismissed "${e.task.title}".',
+    );
     await _refresh();
   }
 
   Future<void> _signIn() async {
+    if (!await explainGoogleAccess(context)) return;
     try {
-      await GoogleAuth.signIn();
+      await SyncPipeline.signInAndStartGmail();
     } catch (e) {
-      if (mounted) setState(() => _status = '❌ Sign-in failed: $e');
+      if (mounted) showMessage(context, 'Sign-in failed: $e');
     }
     await _refresh();
   }
 
-  /// Opens a screen; when you come back, everything is reloaded.
   Future<void> _open(Widget screen) async {
     await Navigator.of(context).push(MaterialPageRoute(builder: (_) => screen));
-    // A test screen may have taken over the live SMS listener.
-    await _listenForSms();
     await _refresh();
   }
 
+  /// Things that stop TaskBot from working, each with a fix.
+  List<(String, VoidCallback)> get _problems => _demo
+      ? []
+      : [
+          if (_email == null) ('Sign in to Google', _signIn),
+          if (!_hasKey)
+            ('Add your Gemini key', () => _open(const GeminiKeyScreen())),
+          if (_settings.smsOn && !_chatAccess)
+            (
+              'Allow reading SMS and chat notifications',
+              () => explainMessageAccess(context),
+            ),
+          if (_batteryOk == false)
+            (
+              'Let TaskBot run in the background',
+              SystemSettings.requestIgnoreBatteryOptimizations,
+            ),
+        ];
+
   @override
   Widget build(BuildContext context) {
+    final p = Palette.of(context);
+    final problems = _problems;
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('TaskBot'),
-        actions: [
-          IconButton(
-            tooltip: 'Activity',
-            icon: const Icon(Icons.history),
-            onPressed: () => _open(const ActivityScreen()),
+      body: SafeArea(
+        bottom: false,
+        child: RefreshIndicator(
+          color: p.accent,
+          onRefresh: _refresh,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 32),
+            children: [
+              _topBar(problems.isNotEmpty),
+              const SizedBox(height: 34),
+              _today(),
+              const SizedBox(height: 28),
+              _numbers(),
+              const SizedBox(height: 24),
+              _checkButton(),
+              if (_settings.paused && !_demo) ...[
+                const SizedBox(height: 16),
+                NoticeCard(
+                  color: p.warn,
+                  title: 'TaskBot is paused',
+                  text: "It isn't checking your messages.",
+                  action: 'Resume',
+                  onAction: _resume,
+                ),
+              ],
+              if (problems.isNotEmpty) ...[
+                SectionLabel(
+                  'Finish setting up',
+                  trailing: '${problems.length} left',
+                ),
+                for (final (i, (text, onTap)) in problems.indexed) ...[
+                  if (i > 0) const Divider(),
+                  Row(
+                    children: [
+                      Expanded(child: Text(text)),
+                      ArrowButton('Fix', onPressed: onTap, color: p.accent),
+                    ],
+                  ),
+                ],
+              ],
+              if (_reviews.isNotEmpty) ...[
+                SectionLabel(
+                  'Needs your review',
+                  trailing: _reviews.length.toString().padLeft(2, '0'),
+                ),
+                for (final (i, e) in _reviews.indexed) ...[
+                  if (i > 0) const Divider(height: 24),
+                  _reviewRow(e),
+                ],
+              ],
+              const SectionLabel('Coming up', trailing: 'Next 7 days'),
+              ..._agenda(),
+            ],
           ),
-          IconButton(
-            tooltip: 'Settings',
-            icon: const Icon(Icons.settings),
-            onPressed: () => _open(const SettingsScreen()),
-          ),
-        ],
-      ),
-      body: RefreshIndicator(
-        onRefresh: _refresh,
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            if (_settings.paused) _pausedCard(),
-            ..._problemCards(),
-            _statusCard(),
-            if (_reviews.isNotEmpty) _reviewCard(),
-            _upcomingCard(),
-          ],
         ),
       ),
     );
   }
 
-  Widget _pausedCard() => Card(
-    color: Colors.orange.shade100,
-    child: ListTile(
-      leading: const Icon(Icons.pause_circle, color: Colors.orange),
-      title: const Text('TaskBot is paused'),
-      subtitle: const Text("It isn't checking your SMS or emails."),
-      trailing: FilledButton(onPressed: _resume, child: const Text('Resume')),
+  Widget _topBar(bool needsSetup) {
+    final p = Palette.of(context);
+    final last = _lastRun;
+    final (Color dot, String status) = _demo
+        ? (p.ok, 'Live · 2 min ago')
+        : _settings.paused
+        ? (p.warn, 'Paused')
+        : needsSetup
+        ? (p.bad, 'Setup needed')
+        : last == null
+        ? (p.soft, 'Waiting')
+        : last.ok
+        ? (p.ok, 'Live · ${_ago(last.time)}')
+        : (p.warn, 'Problem · ${_ago(last.time)}');
+    return Row(
+      children: [
+        const AppLogo(size: 28),
+        const SizedBox(width: 10),
+        const Text(
+          'TaskBot',
+          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+        ),
+        if (_demo) ...[
+          const SizedBox(width: 8),
+          MonoLabel('Demo', color: p.accent, size: 10),
+        ],
+        const Spacer(),
+        if (!_demo &&
+            !_settings.paused &&
+            !needsSetup &&
+            last != null &&
+            !last.ok)
+          InkWell(
+            onTap: () => _explainProblem(last),
+            borderRadius: BorderRadius.circular(6),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+              child: StatusLine(status, dot),
+            ),
+          )
+        else
+          StatusLine(status, dot),
+      ],
+    );
+  }
+
+  /// "Problem" at the top: shows what went wrong in the last check.
+  Future<void> _explainProblem(RunLogEntry run) => showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('The last check had a problem'),
+      content: Text(
+        '${run.kind} · ${_ago(run.time)}\n\n${run.summary}\n\n'
+        'TaskBot tries again by itself at the next check. This goes away '
+        'once a check works.',
+      ),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('OK'),
+        ),
+      ],
     ),
   );
 
-  /// Things that stop TaskBot from working, each with a fix button.
-  List<Widget> _problemCards() {
-    Widget problem(String text, String button, VoidCallback onTap) => Card(
-      color: Colors.red.shade50,
-      child: ListTile(
-        leading: const Icon(Icons.warning_amber, color: Colors.red),
-        title: Text(text),
-        trailing: TextButton(onPressed: onTap, child: Text(button)),
-      ),
+  Widget _today() {
+    final p = Palette.of(context);
+    final now = DateTime.now();
+    final coming = _upcoming?.length ?? 0;
+    final review = _reviews.length;
+    final sentence = [
+      coming == 0
+          ? 'Nothing on your list for the next 7 days.'
+          : '$coming ${coming == 1 ? 'task' : 'tasks'} coming up this week.',
+      if (review > 0)
+        '$review ${review == 1 ? 'needs' : 'need'} a quick look from you.',
+    ].join(' ');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        MonoLabel(_weekdays[now.weekday - 1], color: p.accent),
+        const SizedBox(height: 6),
+        Text(
+          '${now.day} ${_monthNames[now.month - 1]}',
+          style: displayStyle(context, size: 54),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          sentence,
+          style: TextStyle(fontSize: 16, height: 1.45, color: p.soft),
+        ),
+      ],
     );
-    return [
-      if (_email == null)
-        problem('Not signed in to Google', 'Sign in', _signIn),
-      if (!_hasKey)
-        problem(
-          'No Gemini API key',
-          'Add key',
-          () => _open(const Phase2Screen()),
-        ),
-      if (_settings.smsOn && !_smsPermission)
-        problem('SMS permission not given', 'Allow', () async {
-          await SmsSource.requestPermissions();
-          await _listenForSms();
-          await _refresh();
-        }),
-      if (_batteryOk == false)
-        problem(
-          'Battery saver may stop TaskBot',
-          'Allow',
-          SystemSettings.requestIgnoreBatteryOptimizations,
-        ),
-    ];
   }
 
-  Widget _statusCard() {
-    final last = _lastRun;
-    final ok = last != null && last.ok;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+  Widget _numbers() {
+    final p = Palette.of(context);
+    Widget number(String value, String label, VoidCallback? onTap) {
+      return Expanded(
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(8),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(
-                  last == null
-                      ? Icons.hourglass_empty
-                      : ok
-                      ? Icons.check_circle
-                      : Icons.error_outline,
-                  color: last == null
-                      ? Colors.grey
-                      : ok
-                      ? Colors.green
-                      : Colors.orange,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    last == null
-                        ? 'No background check yet'
-                        : 'Last background check: ${_ago(last.time)}',
-                  ),
-                ),
+                Text(value, style: displayStyle(context, size: 42)),
+                const SizedBox(height: 4),
+                MonoLabel(label, size: 9.5),
               ],
             ),
-            const SizedBox(height: 12),
-            FilledButton.icon(
-              onPressed: _busy || _settings.paused ? null : _checkNow,
-              icon: const Icon(Icons.refresh),
-              label: const Text('Check now'),
-            ),
-            if (_status != null) ...[
-              const SizedBox(height: 12),
-              ResultBox(text: _status!, busy: _busy),
-            ],
-          ],
+          ),
         ),
+      );
+    }
+
+    String two(int n) => n.toString().padLeft(2, '0');
+    Widget rule() => Container(
+      width: 1,
+      height: 64,
+      margin: const EdgeInsets.symmetric(horizontal: 14),
+      color: p.line,
+    );
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 14),
+      decoration: BoxDecoration(
+        border: Border.symmetric(horizontal: BorderSide(color: p.line)),
+      ),
+      child: Row(
+        children: [
+          number(
+            two(_addedThisWeek),
+            'Added\nthis week',
+            widget.onShowActivity,
+          ),
+          rule(),
+          number(two(_checkedToday), 'Checked\ntoday', widget.onShowActivity),
+          rule(),
+          number(two(_reviews.length), 'Waiting\nfor you', null),
+        ],
       ),
     );
   }
 
-  Widget _reviewCard() {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
+  Widget _checkButton() {
+    final p = Palette.of(context);
+    return FilledButton(
+      onPressed: _busy || (_settings.paused && !_demo) ? null : _checkNow,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          if (_busy)
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2, color: p.soft),
+            )
+          else
+            const Icon(Icons.sync, size: 19),
+          const SizedBox(width: 10),
+          Text(_busy ? 'Reading your messages' : 'Check messages now'),
+        ],
+      ),
+    );
+  }
+
+  Widget _reviewRow(ReviewEntry e) {
+    final p = Palette.of(context);
+    final start = DateTime.tryParse(e.task.start)?.toLocal();
+    final when = e.times == null || start == null
+        ? 'Date unclear'
+        : e.task.start.contains('T')
+        ? _clock(start)
+        : 'All day';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              '❓ Waiting for your review (${_reviews.length})',
-              style: Theme.of(context).textTheme.titleMedium,
+            DateBlock(e.times == null ? null : start),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  MonoLabel('$when · via ${e.source}', size: 10),
+                  const SizedBox(height: 4),
+                  Text(
+                    e.task.title,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      height: 1.3,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  TypeTag(e.task.type),
+                ],
+              ),
             ),
-            const SizedBox(height: 4),
-            const Text('TaskBot was not sure about these. Add or dismiss?'),
-            const Divider(),
-            for (final e in _reviews)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
+          ],
+        ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            TextButton(
+              style: TextButton.styleFrom(foregroundColor: p.soft),
+              onPressed: _busy ? null : () => _review(e, kActionDismiss),
+              child: const Text('Dismiss'),
+            ),
+            ArrowButton(
+              'Add to calendar',
+              color: p.accent,
+              onPressed: _busy || e.times == null
+                  ? null
+                  : () => _review(e, kActionAdd),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  List<Widget> _agenda() {
+    final p = Palette.of(context);
+    final events = _upcoming;
+    if (events == null) {
+      return [
+        Padding(
+          padding: const EdgeInsets.all(24),
+          child: Center(child: CircularProgressIndicator(color: p.accent)),
+        ),
+      ];
+    }
+    if (_upcomingError != null) {
+      return [NoticeCard(color: p.bad, title: _upcomingError!)];
+    }
+    if (events.isEmpty) {
+      return const [
+        EmptyNote(
+          title: 'A clear week.',
+          text:
+              'When TaskBot finds a bill, meeting or appointment in your '
+              'messages, it shows up here and in your Google Calendar.',
+        ),
+      ];
+    }
+    final rows = <Widget>[];
+    DateTime? lastDay;
+    for (final e in events) {
+      final start = CalendarService.eventStart(e);
+      final day = DateTime(start.year, start.month, start.day);
+      final newDay = day != lastDay;
+      if (newDay && lastDay != null) rows.add(const Divider(height: 32));
+      lastDay = day;
+      final when = CalendarService.isAllDay(e) ? 'All day' : _clock(start);
+      rows.add(
+        Padding(
+          padding: EdgeInsets.only(top: newDay ? 0 : 16),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (newDay) DateBlock(day) else const SizedBox(width: 48),
+              const SizedBox(width: 14),
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    MonoLabel(
+                      _isToday(day) ? '$when · today' : when,
+                      color: _isToday(day) ? p.accent : null,
+                      size: 10,
+                    ),
+                    const SizedBox(height: 4),
                     Text(
-                      e.task.title,
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+                      CalendarService.withoutEmoji(e.summary ?? '(no title)'),
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w500,
+                        height: 1.3,
+                      ),
                     ),
-                    Text(
-                      '${e.times == null ? 'Date unclear' : friendlyTime(e.task.start)}'
-                      ' · from ${e.source}',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    Row(
-                      children: [
-                        TextButton(
-                          onPressed: _busy || e.times == null
-                              ? null
-                              : () => _review(e, kActionAdd),
-                          child: const Text('Add'),
-                        ),
-                        TextButton(
-                          onPressed: _busy
-                              ? null
-                              : () => _review(e, kActionDismiss),
-                          child: const Text('Dismiss'),
-                        ),
-                      ],
-                    ),
+                    const SizedBox(height: 6),
+                    TypeTag(CalendarService.taskType(e)),
                   ],
                 ),
               ),
-          ],
+            ],
+          ),
         ),
-      ),
-    );
+      );
+    }
+    return rows;
   }
 
-  Widget _upcomingCard() {
-    final events = _upcoming;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '📅 Coming up (next 7 days)',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 4),
-            const Text('Tasks TaskBot added to your Google Calendar.'),
-            const Divider(),
-            if (events == null)
-              const Padding(
-                padding: EdgeInsets.all(8),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            else if (_upcomingError != null)
-              Text(_upcomingError!, style: const TextStyle(color: Colors.red))
-            else if (events.isEmpty)
-              const Text(
-                'Nothing in the next 7 days.',
-                style: TextStyle(fontStyle: FontStyle.italic),
-              )
-            else
-              for (final e in events)
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(e.summary ?? '(no title)'),
-                  subtitle: Text(_eventWhen(e)),
-                ),
-          ],
-        ),
-      ),
-    );
+  static const _weekdays = [
+    'Monday', 'Tuesday', 'Wednesday', 'Thursday', //
+    'Friday', 'Saturday', 'Sunday',
+  ];
+  static const _monthNames = [
+    'January', 'February', 'March', 'April', 'May', 'June', //
+    'July', 'August', 'September', 'October', 'November', 'December',
+  ];
+
+  static bool _isToday(DateTime day) {
+    final now = DateTime.now();
+    return day.year == now.year && day.month == now.month && day.day == now.day;
   }
 
-  /// "Fri 28 Nov" (all day) or "Fri 28 Nov, 3:00 PM".
-  static String _eventWhen(Event e) {
-    final start = CalendarService.eventStart(e);
-    return friendlyTime(
-      CalendarService.isAllDay(e) ? dayKey(start) : isoWithOffset(start),
-    );
+  static String _clock(DateTime t) {
+    final h = t.hour % 12 == 0 ? 12 : t.hour % 12;
+    final m = t.minute.toString().padLeft(2, '0');
+    return '$h:$m ${t.hour < 12 ? 'AM' : 'PM'}';
   }
 
   static String _ago(DateTime t) {
     final d = DateTime.now().difference(t);
     if (d.inMinutes < 1) return 'just now';
     if (d.inMinutes < 60) return '${d.inMinutes} min ago';
-    if (d.inHours < 24) return '${d.inHours} h ${d.inMinutes % 60} min ago';
-    return '${d.inDays} day(s) ago';
+    if (d.inHours < 24) return '${d.inHours} h ago';
+    return '${d.inDays} d ago';
   }
 }

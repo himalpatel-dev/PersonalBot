@@ -1,15 +1,15 @@
 package com.personal.taskbot.mms;
 
 import android.app.NotificationManager;
-import android.content.ComponentName;
 import android.content.ContentResolver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.database.Cursor;
-import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.CalendarContract;
 import android.provider.Settings;
 import android.util.Log;
 
@@ -17,9 +17,6 @@ import androidx.annotation.NonNull;
 
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -32,16 +29,12 @@ import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 
 /**
- * Reads received messages from Android's MMS inbox (content://mms/inbox).
- * Google Messages keeps RCS chat messages there, not in the SMS inbox.
- * Only the sender, times and text are read; pictures are ignored.
- * Also hands over the chats saved by {@link ChatNotificationListener}.
+ * Hands over the SMS and chat messages saved by
+ * {@link ChatNotificationListener}, opens Android's "Notification access"
+ * page, and encrypts saved data ({@link Vault}). TaskBot has no SMS
+ * permission: it reads new messages only from their notifications.
  */
 public class TaskbotMmsPlugin implements FlutterPlugin, MethodChannel.MethodCallHandler {
-    /** PduHeaders.FROM: the "from" row in content://mms/ID/addr. */
-    private static final int ADDR_FROM = 137;
-    private static final String TAG = "TaskbotMms";
-
     private MethodChannel channel;
     private Context context;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -62,9 +55,6 @@ public class TaskbotMmsPlugin implements FlutterPlugin, MethodChannel.MethodCall
     @Override
     public void onMethodCall(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
         switch (call.method) {
-            case "inbox":
-                inbox(call, result);
-                return;
             case "chats":
                 worker.execute(() -> {
                     List<Map<String, Object>> rows = new ArrayList<>();
@@ -78,6 +68,31 @@ public class TaskbotMmsPlugin implements FlutterPlugin, MethodChannel.MethodCall
                     main.post(() -> result.success(rows));
                 });
                 return;
+            case "setListening":
+                final Boolean on = call.argument("on");
+                worker.execute(() -> {
+                    ChatQueue.setEnabled(context, on == null || on);
+                    main.post(() -> result.success(null));
+                });
+                return;
+            case "clearChats":
+                worker.execute(() -> {
+                    ChatQueue.clear(context);
+                    main.post(() -> result.success(null));
+                });
+                return;
+            case "syncCalendar":
+                result.success(syncCalendar());
+                return;
+            case "seal":
+            case "open":
+                crypt(call, result);
+                return;
+            case "readSecret":
+            case "writeSecret":
+            case "deleteSecret":
+                secret(call, result);
+                return;
             case "hasNotificationAccess":
                 result.success(hasNotificationAccess());
                 return;
@@ -88,6 +103,74 @@ public class TaskbotMmsPlugin implements FlutterPlugin, MethodChannel.MethodCall
             default:
                 result.notImplemented();
         }
+    }
+
+    /**
+     * Asks Android to download calendar changes now, so a calendar app that
+     * reads Android's calendar (like Samsung Calendar) shows an event TaskBot
+     * just added right away, not at its next sync. No permission needed;
+     * if Android ignores it, the calendar app still syncs later by itself.
+     */
+    private boolean syncCalendar() {
+        try {
+            Bundle extras = new Bundle();
+            extras.putBoolean(ContentResolver.SYNC_EXTRAS_MANUAL, true);
+            extras.putBoolean(ContentResolver.SYNC_EXTRAS_EXPEDITED, true);
+            ContentResolver.requestSync(null, CalendarContract.AUTHORITY, extras);
+            return true;
+        } catch (Exception e) {
+            Log.w("TaskbotMms", "could not request a calendar sync: " + e);
+            return false;
+        }
+    }
+
+    /** Encrypts ("seal") or decrypts ("open") a list of texts in one call. */
+    private void crypt(MethodCall call, MethodChannel.Result result) {
+        final boolean seal = "seal".equals(call.method);
+        final List<String> in = call.argument("texts");
+        worker.execute(() -> {
+            try {
+                List<String> out = new ArrayList<>();
+                if (in != null) {
+                    for (String s : in) {
+                        out.add(seal ? Vault.seal(context, s) : Vault.open(context, s));
+                    }
+                }
+                main.post(() -> result.success(out));
+            } catch (Exception e) {
+                main.post(() -> result.error("vault", e.toString(), null));
+            }
+        });
+    }
+
+    /** Reads, saves or deletes one secret ({@link Secrets}). */
+    private void secret(MethodCall call, MethodChannel.Result result) {
+        final String method = call.method;
+        final String name = call.argument("name");
+        final String value = call.argument("value");
+        if (name == null || name.isEmpty()) {
+            result.error("secret", "no name", null);
+            return;
+        }
+        worker.execute(() -> {
+            try {
+                String out = null;
+                switch (method) {
+                    case "readSecret":
+                        out = Secrets.read(context, name);
+                        break;
+                    case "writeSecret":
+                        Secrets.write(context, name, value == null ? "" : value);
+                        break;
+                    default:
+                        Secrets.delete(context, name);
+                }
+                final String reply = out;
+                main.post(() -> result.success(reply));
+            } catch (Exception e) {
+                main.post(() -> result.error("secret", e.toString(), null));
+            }
+        });
     }
 
     private ComponentName listener() {
@@ -121,113 +204,5 @@ public class TaskbotMmsPlugin implements FlutterPlugin, MethodChannel.MethodCall
             context.startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         }
-    }
-
-    private void inbox(MethodCall call, MethodChannel.Result result) {
-        Number since = call.argument("sinceMs");
-        Number limit = call.argument("limit");
-        final long sinceMs = since == null ? 0 : since.longValue();
-        final int max = limit == null ? 500 : limit.intValue();
-        // Reading the provider can be slow: keep it off the main thread.
-        worker.execute(() -> {
-            try {
-                List<Map<String, Object>> rows = readInbox(sinceMs, max);
-                main.post(() -> result.success(rows));
-            } catch (SecurityException e) {
-                main.post(() -> result.error("permission", e.getMessage(), null));
-            } catch (Exception e) {
-                main.post(() -> result.error("failed", e.toString(), null));
-            }
-        });
-    }
-
-    private List<Map<String, Object>> readInbox(long sinceMs, int max) {
-        ContentResolver cr = context.getContentResolver();
-        List<Map<String, Object>> rows = new ArrayList<>();
-        // For checking with "adb logcat -s TaskbotMms": ids and times only.
-        StringBuilder seen = new StringBuilder();
-        // MMS dates are in seconds. ">=" may return a message from the same
-        // second again; the Dart side drops anything not newer than sinceMs.
-        try (Cursor c = cr.query(
-                Uri.parse("content://mms/inbox"),
-                new String[]{"_id", "date", "date_sent"},
-                "date >= ?",
-                new String[]{String.valueOf(sinceMs / 1000)},
-                "date ASC")) {
-            if (c == null) {
-                Log.d(TAG, "inbox since " + sinceMs + ": no cursor");
-                return rows;
-            }
-            while (c.moveToNext() && rows.size() < max) {
-                long id = c.getLong(0);
-                String text = readText(cr, id);
-                boolean hasText = text != null && !text.trim().isEmpty();
-                seen.append(' ').append(id).append('@').append(c.getLong(1))
-                        .append(hasText ? "" : "(no text)");
-                if (!hasText) continue;
-                Map<String, Object> row = new HashMap<>();
-                row.put("date", c.getLong(1) * 1000L);
-                row.put("dateSent", c.isNull(2) ? 0L : c.getLong(2) * 1000L);
-                row.put("from", readFrom(cr, id));
-                row.put("text", text);
-                rows.add(row);
-            }
-        }
-        Log.d(TAG, "inbox since " + sinceMs + ":" + (seen.length() == 0 ? " none" : seen));
-        return rows;
-    }
-
-    /** All text/plain parts of message [id], joined with new lines. */
-    static String readText(ContentResolver cr, long id) {
-        StringBuilder sb = new StringBuilder();
-        try (Cursor p = cr.query(
-                Uri.parse("content://mms/part"),
-                new String[]{"_id", "ct", "text", "_data"},
-                "mid = ?",
-                new String[]{String.valueOf(id)},
-                null)) {
-            if (p == null) return null;
-            while (p.moveToNext()) {
-                if (!"text/plain".equals(p.getString(1))) continue;
-                String part = p.isNull(3)
-                        ? p.getString(2)
-                        : readPartFile(cr, p.getLong(0)); // long texts are in a file
-                if (part == null) continue;
-                if (sb.length() > 0) sb.append('\n');
-                sb.append(part);
-            }
-        }
-        return sb.toString();
-    }
-
-    private static String readPartFile(ContentResolver cr, long partId) {
-        try (InputStream in = cr.openInputStream(Uri.parse("content://mms/part/" + partId))) {
-            if (in == null) return null;
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            return out.toString(StandardCharsets.UTF_8.name());
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private String readFrom(ContentResolver cr, long id) {
-        try (Cursor a = cr.query(
-                Uri.parse("content://mms/" + id + "/addr"),
-                new String[]{"address"},
-                "type = ?",
-                new String[]{String.valueOf(ADDR_FROM)},
-                null)) {
-            if (a != null && a.moveToFirst()) {
-                String address = a.getString(0);
-                if (address != null && !address.isEmpty()
-                        && !"insert-address-token".equals(address)) {
-                    return address;
-                }
-            }
-        }
-        return "Unknown sender";
     }
 }

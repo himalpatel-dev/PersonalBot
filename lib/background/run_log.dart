@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../data/vault.dart';
+
 /// One background run, shown on the Phase 5 screen.
 class RunLogEntry {
   RunLogEntry(this.time, this.kind, this.summary, this.ok);
@@ -28,6 +30,7 @@ class RunLogEntry {
 
 /// What the background jobs did, so you can check that TaskBot kept running
 /// all day without being opened. Keeps the newest 300 runs (about 3 days).
+/// Encrypted ([Vault]): error texts can contain bits of messages.
 class RunLog {
   static const _kKey = 'bg_run_log';
   static const _max = 300;
@@ -37,15 +40,24 @@ class RunLog {
     final entries = await list();
     entries.insert(0, RunLogEntry(DateTime.now(), kind, summary, ok));
     if (entries.length > _max) entries.removeRange(_max, entries.length);
-    await prefs.setString(
-      _kKey,
-      jsonEncode([for (final e in entries) e.toJson()]),
-    );
+    try {
+      await prefs.setString(
+        _kKey,
+        await Vault.seal(jsonEncode([for (final e in entries) e.toJson()])),
+      );
+    } catch (_) {
+      // Key store not usable: skip this log entry rather than save it plain.
+    }
   }
+
+  /// Deletes the log (used when you sign out).
+  static Future<void> clear() => SharedPreferencesAsync().remove(_kKey);
 
   /// Newest first.
   static Future<List<RunLogEntry>> list() async {
-    final raw = await SharedPreferencesAsync().getString(_kKey);
+    final stored = await SharedPreferencesAsync().getString(_kKey);
+    if (stored == null) return [];
+    final raw = await Vault.open(stored);
     if (raw == null) return [];
     try {
       return [

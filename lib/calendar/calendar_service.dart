@@ -2,7 +2,11 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 import 'package:googleapis/calendar/v3.dart';
+import 'package:flutter/foundation.dart';
 import 'package:googleapis_auth/googleapis_auth.dart' show AuthClient;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../auth/google_auth.dart';
 
 import '../pipeline/dedupe.dart';
 import '../pipeline/extractor.dart';
@@ -76,10 +80,54 @@ class TaskTimes {
 }
 
 /// Talks to Google Calendar.
+///
+/// TaskBot has only the `calendar.app.created` permission: it can make its
+/// own calendar ("TaskBot") and manage the events in it, and it can't see
+/// or change any other calendar. Every task goes into the TaskBot calendar,
+/// which shows up in the user's calendar apps next to their other calendars.
 class CalendarService {
   CalendarService(AuthClient client) : _api = CalendarApi(client);
 
   final CalendarApi _api;
+  String? _calendarId;
+
+  /// Name and description of the calendar TaskBot makes.
+  static const kCalendarName = 'TaskBot';
+  static const _kCalendarNote =
+      'Reminders that TaskBot found in your messages and emails.';
+  static const _kIdKeyPrefix = 'taskbot_calendar_id:';
+
+  /// The TaskBot calendar's id, or null if there is none yet.
+  /// [create]: make the calendar if it doesn't exist (only when adding).
+  Future<String?> _calendar({bool create = false}) async {
+    if (_calendarId != null) return _calendarId;
+    final email = await GoogleAuth.savedEmail();
+    final prefs = SharedPreferencesAsync();
+    final key = '$_kIdKeyPrefix${email ?? ''}';
+
+    // 1. The calendar made earlier, if the user hasn't deleted it.
+    final saved = await prefs.getString(key);
+    if (saved != null) {
+      try {
+        await _api.calendars.get(saved);
+        return _calendarId = saved;
+      } on DetailedApiRequestError catch (e) {
+        if (e.status != 404 && e.status != 410) rethrow;
+        await prefs.remove(key); // deleted: make a new one below
+      }
+    }
+
+    // 2. Make it. (TaskBot's narrow permission can't list calendars, so
+    //    after a reinstall it can't find the old one and makes a new one.
+    //    The saved id survives signing out, so that keeps the same one.)
+    if (!create) return null;
+    final made = await _api.calendars.insert(
+      Calendar(summary: kCalendarName, description: _kCalendarNote),
+    );
+    await prefs.setString(key, made.id!);
+    debugPrint('TaskBot: made the TaskBot calendar');
+    return _calendarId = made.id;
+  }
 
   /// Emoji prefix for each task type.
   static String emojiFor(String type) {
@@ -153,8 +201,10 @@ class CalendarService {
   /// Best effort: if Calendar can't be asked, returns null.
   Future<Event?> findSimilar(ExtractedTask task, TaskTimes when) async {
     try {
+      final calendarId = await _calendar();
+      if (calendarId == null) return null; // no TaskBot calendar yet
       final events = await _api.events.list(
-        'primary',
+        calendarId,
         timeMin: when.windowStart.toUtc(),
         timeMax: when.windowEnd.toUtc(),
         singleEvents: true,
@@ -162,7 +212,7 @@ class CalendarService {
         privateExtendedProperty: ['task_type=${task.type}'],
       );
       for (final e in events.items ?? const <Event>[]) {
-        if (titlesSimilar(_withoutEmoji(e.summary ?? ''), task.title)) {
+        if (titlesSimilar(withoutEmoji(e.summary ?? ''), task.title)) {
           return e;
         }
       }
@@ -175,10 +225,12 @@ class CalendarService {
   /// Events TaskBot added (from SMS or Gmail) between [from] and [to],
   /// soonest first. Events you added yourself are not included.
   Future<List<Event>> taskBotEvents(DateTime from, DateTime to) async {
+    final calendarId = await _calendar();
+    if (calendarId == null) return []; // nothing added yet
     final byId = <String, Event>{};
     for (final source in const ['sms', 'gmail']) {
       final events = await _api.events.list(
-        'primary',
+        calendarId,
         timeMin: from.toUtc(),
         timeMax: to.toUtc(),
         singleEvents: true,
@@ -203,8 +255,12 @@ class CalendarService {
   /// true for all-day events (no clock time).
   static bool isAllDay(Event e) => e.start?.dateTime == null;
 
+  /// The task type TaskBot saved on the event ("payment", "meeting", …).
+  static String? taskType(Event e) =>
+      e.extendedProperties?.private?['task_type'];
+
   /// "💳 Pay bill" → "Pay bill" (only TaskBot's own emojis are removed).
-  static String _withoutEmoji(String summary) {
+  static String withoutEmoji(String summary) {
     for (final type in const [
       'payment', 'meeting', 'appointment', 'deadline', 'delivery', //
       'call', 'buy', 'sell', 'other',
@@ -216,12 +272,18 @@ class CalendarService {
   }
 
   /// Adds the task to Google Calendar.
-  /// Returns null if this exact task was already added before.
+  /// Returns null if this exact task is already in Calendar.
+  ///
+  /// Calendar keeps the id of a deleted event, so the same task can't simply
+  /// be added again. If you deleted it: with [restoreDeleted] (you tapped
+  /// Add) the event is brought back; otherwise [EventDeletedBefore] is
+  /// thrown, so TaskBot asks you instead of quietly saying "already added".
   Future<Event?> insertTask(
     ExtractedTask task,
     TaskTimes when, {
     required String eventId,
     String source = 'Gmail',
+    bool restoreDeleted = false,
   }) async {
     final emoji = emojiFor(task.type);
     final summary = '$emoji ${task.title}'.trim();
@@ -251,16 +313,27 @@ class CalendarService {
       ),
     );
 
+    final calendarId = (await _calendar(create: true))!;
     try {
-      return await _api.events.insert(event, 'primary');
+      return await _api.events.insert(event, calendarId);
     } on DetailedApiRequestError catch (e) {
-      if (e.status == 409) return null; // already in Calendar
-      rethrow;
+      if (e.status != 409) rethrow;
     }
+    // 409: an event with this id exists. Is it still in Calendar?
+    final Event old;
+    try {
+      old = await _api.events.get(calendarId, eventId);
+    } catch (_) {
+      return null; // can't tell: assume it is
+    }
+    if (old.status != 'cancelled') return null; // already in Calendar
+    if (!restoreDeleted) throw EventDeletedBefore();
+    event.status = 'confirmed';
+    return _api.events.update(event, calendarId, eventId);
   }
 
   /// Phase 1 test: adds "TaskBot test event" tomorrow 10:00–10:30 AM.
-  Future<Event> createTestEvent() {
+  Future<Event> createTestEvent() async {
     final now = DateTime.now();
     final start = DateTime(now.year, now.month, now.day + 1, 10, 0);
     final end = start.add(const Duration(minutes: 30));
@@ -278,6 +351,13 @@ class CalendarService {
         private: {'taskbot_source': 'phase1_test'},
       ),
     );
-    return _api.events.insert(event, 'primary');
+    return _api.events.insert(event, (await _calendar(create: true))!);
   }
+}
+
+/// You deleted this task's event from Calendar earlier, so TaskBot doesn't
+/// add it again on its own (it asks you instead).
+class EventDeletedBefore implements Exception {
+  @override
+  String toString() => 'You deleted this event from Calendar earlier.';
 }
